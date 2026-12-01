@@ -4,6 +4,8 @@
 
 Import completed structural-variant results into AutoKaryoScope without rerunning the SV caller.
 
+[Caller arguments](#caller-specific-arguments) | [Commands](#complete-commands) | [Multiple files](#several-files-or-callers) | [Multiple pairs](#several-assembly-pairs) | [File structures](#file-contents-and-coordinates) | [Input checklist](#input-checklist)
+
 > **Software availability:** this guide describes the prepared local software, not the older source currently on GitHub main. The initial importer is implemented in revision `cdf9014`; the additional assembly-caller formats below are present in the subsequent local working tree and are not yet a published release. Publishing this documentation does not publish those code changes.
 
 ## Two different workflows
@@ -113,6 +115,16 @@ C	D	pav-vcf	CD.vcf.gz
 
 The labels must match `--genome-labels`, or the default labels derived from the input filenames. Four inputs represent A/B, B/C and C/D, not all six possible pairs. Pairs without files have no imported assessment. A multi-pair native AutoKyS summary requires explicit pair selection in a source table using its original genome order.
 
+| Source-table column | Required content |
+| --- | --- |
+| `reference` | Exact label of the earlier assembly in an adjacent pair. |
+| `query` | Exact label of the next assembly. |
+| `format` | One parser name from the caller-specific or common-format tables above. |
+| `path` | Path to the existing result; relative paths start at the source-table directory. |
+| `caller` (optional) | Override the displayed source label without changing the parser. |
+
+Use Tab separators and retain the header. A source table may list several callers for one pair, but cannot contain nested source tables. Do not select a single raw VCF with four assemblies and assume its pair can be inferred from chromosome names.
+
 ## File contents and coordinates
 
 ### VCF
@@ -126,6 +138,18 @@ chr1	100000	del1	N	<DEL>	.	PASS	SVTYPE=DEL;END=120000;SVLEN=-20000
 
 A complete VCF also contains `##` metadata. Do not manually convert its coordinates to BED before import; the selected parser performs the conversion. SVIM-asm has event-specific coordinate handling, and MUM&Co uses a dedicated decoder, including its nonstandard insertion encoding.
 
+| VCF field | Meaning for import |
+| --- | --- |
+| `#CHROM` | Reference sequence ID, exactly matching the input assembly. |
+| `POS` | Original VCF position; leave it in the caller's native convention. |
+| `ID` | Original record identifier; `.` can represent an unavailable ID. |
+| `REF`, `ALT` | Reference and alternate alleles, including symbolic SV alleles such as `<DEL>`. |
+| `QUAL` | Original quality, or `.` when unavailable. |
+| `FILTER` | Original filter status, such as `PASS`; it is retained for inspection. |
+| `INFO` | SV annotations such as `SVTYPE`, `END` and `SVLEN`. |
+
+The generic parser requires END or SVLEN to determine a symbolic interval. It can retain FORMAT/sample columns without performing sample selection or genotype interpretation. SVIM-asm auto-detection needs its `##source=SVIM-asm...` header; otherwise select `svim-asm-vcf` explicitly. A `.vcf` filename alone does not establish the caller-specific coordinate rules.
+
 ### Normalized event TSV
 
 Use this format for custom callers or several assembly pairs. Fields are Tab-separated, with an exact header:
@@ -138,6 +162,25 @@ A	B	custom	DEL	del1	chr3	400000	430000	.	.	.
 
 TSV coordinates are **0-based, half-open**. For a breakpoint use `start=end`. An unknown side has three separate `.` fields. At least one complete side is required. Sequence IDs must match the original assembly exactly. Optional fields include `size_bp`, `filter`, `ref_geometry`, `query_geometry`, `pair` and `native_coordinates_json`.
 
+| Required columns | Meaning |
+| --- | --- |
+| `reference`, `query` | Assembly labels identifying one adjacent comparison, not chromosome names. |
+| `caller` | Name of the caller or custom source to display. |
+| `native_type` | Original type, such as INV, INS, DEL, DUP or BND. Unknown types retain their labels. |
+| `id` | Source event ID; use `.` if unavailable. Records retain separate file/line identities. |
+| `ref_chr`, `ref_start`, `ref_end` | Reference sequence and ascending native coordinates. |
+| `query_chr`, `query_start`, `query_end` | Query sequence and ascending native coordinates, or three `.` fields for an unknown side. |
+
+| Optional column | Meaning |
+| --- | --- |
+| `size_bp` | Nonnegative reported SV size; an unknown size is not automatically zero. |
+| `filter` | Original filtering status. |
+| `ref_geometry`, `query_geometry` | `interval`, `breakpoint` or `anchor`. An anchor spans one base. |
+| `pair` | Zero-based adjacent-pair index; it must agree with the assembly labels. |
+| `native_coordinates_json` | JSON object preserving original source coordinates or other evidence. |
+
+For example, `400000,430000` describes a 30,000 bp interval. A cut after the first 100 bases is `100,100`. Even for an inversion or an interactively flipped chromosome, store ascending coordinates from the original assembly. A BED3 file alone lacks the assembly pair, caller and event type; provide those fields in the normalized TSV instead.
+
 ### Native format limits
 
 - Assemblytics and MUM&Co reported regions may include flanks; they are not necessarily breakpoint-resolved alleles.
@@ -146,6 +189,19 @@ TSV coordinates are **0-based, half-open**. For a breakpoint use `start=end`. An
 - smartie-sv reference coordinates are displayed; legacy query offsets remain provenance only.
 - Missing query coordinates are not fabricated from reference coordinates.
 - Ordinary SNPs/substitutions without an SV class are not SV records. Retaining a caller label does not make every reported event independently validated.
+
+## Input checklist
+
+1. Use actual Tab characters in TSV/VCF files and retain the required headers.
+2. Match assembly labels to the command and sequence IDs to the original input inventory, including version suffixes.
+3. Confirm reference/query orientation and the order of adjacent PAFs. For A/B, PAF target is A and query is B.
+4. Keep native caller coordinates in raw files. Only normalized event TSV uses the common 0-based, half-open convention.
+5. Do not mix a chromosome name with missing endpoints. For an absent side, use three `.` fields.
+6. Keep coordinates within the original sequence length. Filtering a sequence out of the view does not change its native coordinates.
+7. For mixed explicit formats, use a source table; one `--sv-caller-file-format` applies to every directly supplied file.
+8. Convert BCF to text VCF first. Do not rename a binary file to `.vcf`.
+
+A missing result file is not a zero-call result. A valid call with no displayed ribbon is not necessarily absent: check the imported report, the displayed chromosome selection and the available PAF support.
 
 ## Drawing and reports
 

@@ -137,22 +137,13 @@ B	chr1	1200000	2800000
 
 `species` must match the assembly labels, and `sequence_id` must match the FASTA sequence ID exactly. Coordinates are 0-based and half-open. The table uses illustrative labels `A` and `B`; for the command above, replace them with `G1` and `G2` and add rows for `G3` and `G4` as needed.
 
-Plot completed SVIM-asm calls from a VCF file (requires prepared source revision `cdf9014`):
+You can plot existing SV results without rerunning the caller (requires prepared source revision `cdf9014`):
 
 ```bash
-python AutoKaryoScope.py \
-  --genomes genome1.fa genome2.fa \
-  --genome-labels G1,G2 \
-  --pafs G1_vs_G2.paf \
-  -o ./autokaryoscope_out \
-  --prefix two_genomes_block8000 \
-  -block \
-  --block-limit 8000 \
-  --sv-caller-file variants.vcf \
-  --sv-caller-file-format svim-asm-vcf
+AutoKaryoScope --genomes A.fa B.fa --sv-caller-file variants.vcf --sv-caller-file-format svim-asm-vcf -o result
 ```
 
-`--sv-caller-file` imports completed results without running the caller; `--sv-caller-file-format` selects the parser. For all caller-specific arguments, VCF/TSV formats, multiple files and multi-genome source tables, see the **[SV result import guide](docs/sv-import/README.md)**.
+For supported callers, file structures, coordinate conventions and multi-file examples, read the **[documentation](docs/README.md)** and the **[SV import guide](docs/sv-import/README.md)**.
 
 ## Demo
 
