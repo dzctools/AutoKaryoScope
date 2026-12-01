@@ -55,7 +55,7 @@ python AutoKaryoScope.py \
   --title "Four-genome synteny"
 ```
 
-When existing PAF files are provided, `--genomes` can use FASTA, samtools `.fai`, or BED-like chromosome coordinate files. Full FASTA files are only required when AutoKaryoScope needs to run minimap2 automatically.
+When existing PAF files are provided, `--genomes` can use FASTA, samtools `.fai`, or BED-like chromosome coordinate files for synteny plotting. Full FASTA files are required for automatic minimap2 alignment, external SV callers, and sequence-based inversion verification.
 
 ```bash
 python AutoKaryoScope.py \
@@ -87,6 +87,60 @@ Open the output HTML file in a browser:
 ```text
 autokaryoscope_out/<prefix>.multi_synteny.html
 ```
+
+The SV-caller and centromere examples below target prepared source revision `8b9f0ec`, which has not yet been published in this repository. Updating this README does not update the software; use that source revision for these options. The proposed `--sv-caller-file` interface is not implemented even in that revision.
+
+Run SV callers and load existing centromere annotations:
+
+```bash
+python AutoKaryoScope.py \
+  --genomes genome1.fa genome2.fa genome3.fa genome4.fa \
+  --genome-labels G1,G2,G3,G4 \
+  --pafs G1_vs_G2.paf,G2_vs_G3.paf,G3_vs_G4.paf \
+  -o ./autokaryoscope_out \
+  --prefix four_genomes_block8000 \
+  -block \
+  --block-limit 8000 \
+  --sv-caller syri \
+  --sv-caller svim-asm \
+  --centromeres centromeres.tsv
+```
+
+Supported SV callers in that revision are `autokys` (built-in candidate screening), `syri`, and `svim-asm`. Repeat `--sv-caller` to run multiple callers; their results are retained separately, not merged into consensus calls. Install SyRI and SVIM-asm separately; SVIM-asm also requires `minimap2` and `samtools`. The `--centromeres` option reads existing coordinates and does not launch a centromere predictor.
+
+The `centromeres.tsv` file requires a header and at least these four tab-separated columns:
+
+```tsv
+species	sequence_id	start_native	end_native
+A	chr1	1000000	2500000
+B	chr1	1200000	2800000
+```
+
+`species` must match the assembly labels, and `sequence_id` must match the FASTA sequence ID exactly. Coordinates are 0-based and half-open. The table uses illustrative labels `A` and `B`; for the command above, replace them with `G1` and `G2` and add rows for `G3` and `G4` as needed.
+
+Plot previously called SVs using an event file (**proposed interface; `--sv-caller-file` is not implemented in the current version**):
+
+```bash
+python AutoKaryoScope.py \
+  --genomes genome1.fa genome2.fa genome3.fa genome4.fa \
+  --genome-labels G1,G2,G3,G4 \
+  --pafs G1_vs_G2.paf,G2_vs_G3.paf,G3_vs_G4.paf \
+  -o ./autokaryoscope_out \
+  --prefix four_genomes_block8000 \
+  -block \
+  --block-limit 8000 \
+  --sv-caller-file sv.out
+```
+
+For this proposed interface, `sv.out` is a tab-separated event table with a header, regardless of its filename extension:
+
+```tsv
+reference	query	caller	native_type	id	ref_chr	ref_start	ref_end	query_chr	query_start	query_end
+A	B	syri	INV	inv1	chr1	1000000	2200000	chr1	1100000	2300000
+A	B	custom	DEL	del1	chr3	400000	430000	.	.	.
+```
+
+`reference` and `query` must match adjacent assembly labels in the input order. Replace `A` and `B` with `G1` and `G2` for the command above; other rows can describe `G2`/`G3` or `G3`/`G4`. Coordinates are 0-based and half-open. If one side is unknown, set all three fields on that side to `.`. This example documents the planned input format and cannot yet be run with the current CLI.
 
 ## Demo
 
