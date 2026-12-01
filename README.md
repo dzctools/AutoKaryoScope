@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/synteny-banner-centromeres.svg" alt="AutoKaryoScope: two schematic chromosomes with gold centromere markers, conserved synteny ribbons and a local inversion" width="100%">
+  <img src="docs/assets/synteny-banner-header-centromeres.svg" alt="AutoKaryoScope: two schematic chromosomes with gold centromere markers, conserved synteny ribbons and a local inversion" width="100%">
 </p>
 
 <p align="center">
