@@ -1,10 +1,29 @@
+<p align="center">
+  <img src="docs/assets/synteny-banner.svg" alt="AutoKaryoScope: two schematic chromosomes connected by conserved synteny ribbons and a local inversion" width="100%">
+</p>
+
+<p align="center">
+  <a href="#quick-start"><strong>Quick Start</strong></a> &nbsp; / &nbsp;
+  <a href="#demo"><strong>Interactive Demos</strong></a> &nbsp; / &nbsp;
+  <a href="#parameters"><strong>Parameters</strong></a> &nbsp; / &nbsp;
+  <a href="#configuration-file"><strong>Configuration</strong></a> &nbsp; / &nbsp;
+  <a href="#citation"><strong>Citation</strong></a>
+</p>
+
 # AutoKaryoScope
 
-AutoKaryoScope is a Python tool for drawing interactive multi-genome synteny maps from genome FASTA/FAI/BED record files and PAF alignments. It was designed for chromosome-scale comparative genomics, especially for visualizing T2T/non-T2T genome relationships, chromosome-level collinearity, inversions, fusions, translocations, and insertion/deletion-like structural differences.
+**Chromosome-scale comparisons, in an interactive view.**
 
-The main output is a self-contained HTML file with an interactive SVG canvas. The HTML interface supports chromosome focusing, chromosome flipping, SV coloring, manual chromosome color adjustment, and export of the current view to SVG, PNG, and PDF.
+AutoKaryoScope is a Python toolkit for drawing pairwise and multi-genome synteny maps from genome FASTA/FAI/BED records and PAF alignments. Explore chromosome correspondences, inspect rearrangement-like patterns, and compare T2T and non-T2T assemblies.
 
-This project is actively used across our research group and will be referenced in multiple papers from our team; it is genuinely convenient for daily comparative genomics work, and we warmly welcome you to try it.
+| Compare | Inspect | Export |
+| :--- | :--- | :--- |
+| Two or more ordered assemblies | Focus regions and reverse chromosome orientation | SVG, PNG and PDF |
+| Reuse PAF or align FASTA with minimap2 | Inspect alignment coordinates and SV-colored links | Interactive HTML and tabular reports |
+
+The opening graphic is a schematic, not an experimental result. Commands for prepared, unpublished source revisions are explicitly marked below.
+
+---
 
 ## Quick Start
 

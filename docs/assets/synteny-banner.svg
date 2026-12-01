@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="460" viewBox="0 0 1200 460" role="img" aria-labelledby="title description">
+  <title id="title">AutoKaryoScope: interactive chromosome-scale synteny</title>
+  <desc id="description">A schematic comparison of two chromosomes. Teal and grey ribbons show conserved correspondence; coral ribbons reverse within a local interval. This is an illustration, not an analysis result.</desc>
+  <rect width="1200" height="460" fill="#f6f9f8"/>
+  <g font-family="Arial, Helvetica, sans-serif" letter-spacing="0">
+    <text x="58" y="91" fill="#20383a" font-size="62" font-weight="700">AutoKaryoScope</text>
+    <text x="60" y="133" fill="#506868" font-size="23">Interactive synteny. Chromosome-scale perspective.</text>
+    <path d="M60 163H1140" stroke="#d8e3e0"/>
+    <g fill="#a5b9b4" fill-opacity=".38">
+      <path d="M192 224C192 274 198 300 198 350H278C278 300 272 274 272 224Z"/>
+      <path d="M282 224C282 274 291 300 291 350H373C373 300 364 274 364 224Z"/>
+      <path d="M374 224C374 274 384 300 384 350H452C452 300 442 274 442 224Z"/>
+      <path d="M497 224C497 274 505 300 505 350H580C580 300 572 274 572 224Z"/>
+      <path d="M582 224C582 274 589 300 589 350H642C642 300 635 274 635 224Z"/>
+      <path d="M833 224C833 274 827 300 827 350H914C914 300 920 274 920 224Z"/>
+      <path d="M930 224C930 274 923 300 923 350H1004C1004 300 1011 274 1011 224Z"/>
+      <path d="M1021 224C1021 274 1018 300 1018 350H1112C1112 300 1115 274 1115 224Z"/>
+    </g>
+    <g fill="#13877b" fill-opacity=".24">
+      <path d="M192 224C192 280 198 295 198 350H218C218 295 212 280 212 224Z"/>
+      <path d="M314 224C314 280 323 295 323 350H343C343 295 334 280 334 224Z"/>
+      <path d="M528 224C528 280 536 295 536 350H552C552 295 544 280 544 224Z"/>
+      <path d="M868 224C868 280 862 295 862 350H884C884 295 890 280 890 224Z"/>
+      <path d="M1060 224C1060 280 1057 295 1057 350H1077C1077 295 1080 280 1080 224Z"/>
+    </g>
+    <g fill="#d97868" fill-opacity=".47">
+      <path d="M649 224C649 282 804 292 804 350H779C779 292 674 282 674 224Z"/>
+      <path d="M681 224C681 282 773 292 773 350H747C747 292 707 282 707 224Z"/>
+      <path d="M714 224C714 282 740 292 740 350H714C714 292 740 282 740 224Z"/>
+      <path d="M747 224C747 282 707 292 707 350H681C681 292 773 282 773 224Z"/>
+      <path d="M780 224C780 282 674 292 674 350H649C649 292 805 282 805 224Z"/>
+    </g>
+    <g fill="none" stroke-width="1" stroke="#8da7a0" stroke-opacity=".7">
+      <path d="M245 224C245 280 251 295 251 350"/>
+      <path d="M401 224C401 280 411 295 411 350"/>
+      <path d="M609 224C609 280 616 295 616 350"/>
+      <path d="M962 224C962 280 955 295 955 350"/>
+    </g>
+    <g>
+      <path d="M192 214H451L464 218L478 214H1115" fill="none" stroke="#147f74" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M198 360H461L475 356L489 360H1112" fill="none" stroke="#294c50" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M649 214H805M649 360H804" fill="none" stroke="#d97868" stroke-width="20"/>
+      <g fill="#f6f9f8" stroke="#f6f9f8" stroke-width="2">
+        <path d="M275 205V223M368 205V223M576 205V223M924 205V223M1015 205V223"/>
+        <path d="M282 351V369M377 351V369M584 351V369M918 351V369M1009 351V369"/>
+      </g>
+    </g>
+    <g font-size="20" font-weight="700" fill="#294c50">
+      <text x="60" y="222">Genome A</text>
+      <text x="60" y="368">Genome B</text>
+    </g>
+    <g font-size="17">
+      <path d="M192 408H217" stroke="#8da7a0" stroke-width="7"/>
+      <text x="230" y="414" fill="#506868">Conserved correspondence</text>
+      <path d="M541 408H566" stroke="#d97868" stroke-width="7"/>
+      <text x="579" y="414" fill="#506868">Local inversion</text>
+      <text x="1138" y="414" fill="#647b77" text-anchor="end">Schematic illustration</text>
+    </g>
+  </g>
+</svg>
