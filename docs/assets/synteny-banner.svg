@@ -1,11 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="460" viewBox="0 0 1200 460" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="245" viewBox="160 187 980 200" role="img" aria-labelledby="title description">
   <title id="title">AutoKaryoScope: interactive chromosome-scale synteny</title>
-  <desc id="description">A schematic comparison of two chromosomes. Teal and grey ribbons show conserved correspondence; coral ribbons reverse within a local interval. This is an illustration, not an analysis result.</desc>
+  <desc id="description">A schematic comparison of two chromosomes. Gold circles mark the centromeres. Teal and grey ribbons show conserved correspondence; coral ribbons reverse within a local interval. This is an illustration, not an analysis result.</desc>
   <rect width="1200" height="460" fill="#f6f9f8"/>
   <g font-family="Arial, Helvetica, sans-serif" letter-spacing="0">
-    <text x="58" y="91" fill="#20383a" font-size="62" font-weight="700">AutoKaryoScope</text>
-    <text x="60" y="133" fill="#506868" font-size="23">Interactive synteny. Chromosome-scale perspective.</text>
-    <path d="M60 163H1140" stroke="#d8e3e0"/>
     <g fill="#a5b9b4" fill-opacity=".38">
       <path d="M192 224C192 274 198 300 198 350H278C278 300 272 274 272 224Z"/>
       <path d="M282 224C282 274 291 300 291 350H373C373 300 364 274 364 224Z"/>
@@ -45,16 +42,9 @@
         <path d="M282 351V369M377 351V369M584 351V369M918 351V369M1009 351V369"/>
       </g>
     </g>
-    <g font-size="20" font-weight="700" fill="#294c50">
-      <text x="60" y="222">Genome A</text>
-      <text x="60" y="368">Genome B</text>
-    </g>
-    <g font-size="17">
-      <path d="M192 408H217" stroke="#8da7a0" stroke-width="7"/>
-      <text x="230" y="414" fill="#506868">Conserved correspondence</text>
-      <path d="M541 408H566" stroke="#d97868" stroke-width="7"/>
-      <text x="579" y="414" fill="#506868">Local inversion</text>
-      <text x="1138" y="414" fill="#647b77" text-anchor="end">Schematic illustration</text>
+    <g fill="#d4ad53" stroke="#f6f9f8" stroke-width="2">
+      <circle cx="464" cy="218" r="9"><title>Centromere</title></circle>
+      <circle cx="475" cy="356" r="9"><title>Centromere</title></circle>
     </g>
   </g>
 </svg>
