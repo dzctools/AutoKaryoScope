@@ -475,6 +475,30 @@ The algorithm:
 
 The initialization step is designed to start from reliable chromosome-scale matches, not from arbitrary local blocks.
 
+## ASA Redesign: Release Candidate
+
+> **Availability:** the descriptions and `--asa-method` options in this section refer to the local **1.3.0rc13 final candidate**, revision `11a4eb2`. This candidate has not been published in this repository; the current GitHub software does not yet provide these options. Updating this README does not change the installed software.
+
+AutoKyS selects alignment blocks separately for each adjacent genome pair. The candidate provides three approaches:
+
+| Mode | Role | Method |
+| --- | --- | --- |
+| `synteny-guided` | CLI default | Builds dominant chromosome-pair correspondences and uses simulated annealing to tune filtering based on synteny and coverage. |
+| `information-constrained` | Experimental | Deduplicates redundant alignment evidence and searches threshold combinations subject to information-retention and independent local-alignment protection constraints. |
+| `synteny-constrained` | Experimental | Adds a dominant-pair skeleton proposal to the same constrained search, while considering alternatives across chromosome pairs and protected alignments outside the skeleton. |
+
+Use a mode explicitly with the candidate software:
+
+```bash
+AutoKaryoScope --genomes A.fa B.fa --pafs AB.paf --asa-method synteny-constrained -o result
+```
+
+The constrained approaches measure coverage as interval unions and, for usable CIGAR alignments, distinct strand-specific paired coordinates. Records without usable CIGAR are assessed separately using an endpoint-based proxy; this is not equivalent to exact paired-base evidence. They protect qualifying independent local alignments and supported chromosome pairs, evaluate a finite set of length, identity and mapping-quality thresholds, and choose a feasible proposal with fewest retained records. If no proposal qualifies, the deduplicated input is returned.
+
+The candidate defaults are `--asa-retention 0.95` and `--asa-pair-support 0.10` for the constrained modes. These are configurable empirical settings, not proof of universal optimality. The retention baseline is admitted input after chromosome selection and an explicitly requested minimum block length; it is **not ground truth**. A downstream display limit such as `-block --block-limit` can hide retained evidence.
+
+**Interpretation and validation:** preserving input information does not establish that a mapping is biologically correct, and no filter can recover relationships missing from upstream alignment. The constrained modes are experimental; comparisons have shown trade-offs, including retention of incorrect competing mappings, and do not establish general accuracy superiority over the default. The combined `synteny-constrained` mode needs its own same-input independent benchmark before broad performance claims. Review the output traces and independently validate candidate rearrangements.
+
 ## Manual Parameter Control
 
 Disable automatic tuning:
