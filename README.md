@@ -107,7 +107,7 @@ Open the output HTML file in a browser:
 autokaryoscope_out/<prefix>.multi_synteny.html
 ```
 
-The SV-caller and centromere examples below target prepared source revision `8b9f0ec`; file-import examples require the newer revision `cdf9014`. These source updates have not yet been published in this repository. This README-only update does not update the software; use the corresponding prepared source revision for these options.
+The SV-caller example below targets prepared revision `8b9f0ec`; SV-file import requires `cdf9014`. The centromere workflow described below targets the newer **rc15 candidate**, revision `1475eda`. These source updates have not yet been published in this repository. Updating this README does not update the software.
 
 Run SV callers and load existing centromere annotations:
 
@@ -125,9 +125,26 @@ python AutoKaryoScope.py \
   --centromeres centromeres.tsv
 ```
 
-Supported SV callers in that revision are `autokys` (built-in candidate screening), `syri`, and `svim-asm`. Repeat `--sv-caller` to run multiple callers; their results are retained separately, not merged into consensus calls. Install SyRI and SVIM-asm separately; SVIM-asm also requires `minimap2` and `samtools`. The `--centromeres` option reads existing coordinates and does not launch a centromere predictor.
+Supported SV callers in the prepared revision include `autokys` (built-in candidate screening), `syri`, and `svim-asm`. Repeat `--sv-caller` to run multiple callers; results are retained separately, not merged into consensus calls. Install external callers and their dependencies separately.
 
-The `centromeres.tsv` file requires a header and at least these four tab-separated columns:
+### Centromere analysis
+
+**rc15 candidate only:** centromere analysis is opt-in. Choose one of the following:
+
+```bash
+# Synteny only; skip centromere analysis
+AutoKaryoScope A.fa B.fa
+
+# Run installed EasyCen, then compute matrices and produce linked HTML
+AutoKaryoScope A.fa B.fa --centromeres
+
+# Import existing candidates, then compute matrices and produce linked HTML
+AutoKaryoScope A.fa B.fa --centromeres centromeres.tsv
+```
+
+The bare `--centromeres` option requires genome FASTA files and an installed EasyCen executable. ModDotPlot 1.0.1 is required in the AutoKyS Python environment to calculate self-similarity matrices; missing dependencies or failed calculations are reported as errors. Supplied valid precomputed self matrices may be reused with `--centromere-matrices matrices.json` together with `--centromeres`. Keep the generated output directory and its companion data together when moving or viewing the result.
+
+For existing predictions, `centromeres.tsv` requires a header and at least four Tab-separated columns:
 
 ```tsv
 species	sequence_id	start_native	end_native
@@ -135,7 +152,7 @@ A	chr1	1000000	2500000
 B	chr1	1200000	2800000
 ```
 
-`species` must match the assembly labels, and `sequence_id` must match the FASTA sequence ID exactly. Coordinates are 0-based and half-open. The table uses illustrative labels `A` and `B`; for the command above, replace them with `G1` and `G2` and add rows for `G3` and `G4` as needed.
+`species` must match the assembly labels and `sequence_id` the corresponding FASTA sequence ID. Coordinates are **0-based and half-open**. With labels `G1,G2,G3,G4` in the four-genome command above, replace `A` and `B` accordingly. For FAI/BED inventories with existing PAF files, the candidate retains legacy coordinate-only behavior; FASTA is needed for sequence-based heatmaps. EasyCen candidates are predictions, not confirmed centromere locations.
 
 You can plot existing SV results without rerunning the caller (requires prepared source revision `cdf9014`):
 
