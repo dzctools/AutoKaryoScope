@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Complex Region View | AutoKaryoScope</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#17252c;background:white;font:13px/1.4 Arial,Helvetica,sans-serif}
+header,.bar,.links{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;padding:8px 14px}
+header{background:#fafbfc;border-bottom:1px solid #dbe1e4}
+h1{font-size:16px;margin:0}header a,.links a{color:#185989}
+.bar{border-bottom:1px solid #dbe1e4}.bar label{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%}
+select{font:inherit;border:1px solid #b9c5cc;border-radius:4px;padding:5px 8px;background:white;min-width:0;max-width:min(235px,65vw)}
+.partners{background:#fafbfc}.links{gap:8px 14px;margin:0;color:#41535a}
+#comparison{width:100%;height:600px;border:0;display:block}
+#focus-status{padding:8px 14px;margin:0;color:#41535a}select:disabled{color:#52626b}
+.evidence-wrap{padding:8px 14px 14px;border-top:1px solid #dbe1e4}
+.evidence-wrap h2{margin:0 0 7px;font-size:14px}.evidence-scroll{overflow-x:auto}
+table{border-collapse:collapse;text-align:left;min-width:690px;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:6px 10px;border-bottom:1px solid #e1e7e9;vertical-align:top}
+th{background:#f3f6f7;color:#30464e}.basis{display:block;font-size:11px;color:#53646a}
+[hidden]{display:none!important}
+</style></head><body>
+<header><strong>AutoKaryoScope</strong><h1>Complex Region View</h1>
+<a id="overview" href="@@OVERVIEW@@">Overview</a><a id="openCentromere" href="@@DETAIL@@">Centromere details</a><a id="evidence-jump" href="#evidence" hidden>Paired sequence evidence</a></header>
+<div class="bar" aria-label="Focal chromosome">
+<label>Species <select id="species"></select></label>
+<label>Chromosome <select id="chromosome"></select></label>
+<label id="window-control">Focal window <select id="window"></select></label>
+<label>Compare <select id="scope"><option value="all">All assemblies</option>
+<option value="local">Original / direct partners</option></select></label>
+<label><input type="checkbox" id="old" checked> Previous PAF</label>
+<label hidden><input type="checkbox" id="new" disabled> 50 kb flank realignment</label>
+<label id="coverage-control" hidden><input type="checkbox" id="coverage" checked> Coverage tracks</label>
+<label id="sequence-control" hidden><input type="checkbox" id="sequence" checked> GC and assembly gaps</label>
+</div>
+<div class="bar partners" aria-label="Corresponding windows" id="partners">
+<label>Upper partner <select id="upper"></select></label>
+<label>Lower partner <select id="lower"></select></label>
+</div>
+<p id="focus-status" aria-live="polite"></p>
+<iframe id="comparison" title="Selected chromosome complex-region alignment"></iframe>
+<section class="evidence-wrap" id="evidence" hidden aria-label="Paired sequence evidence">
+<h2>Paired sequence evidence</h2><div class="evidence-scroll"><table>
+<thead><tr><th>Adjacent windows</th><th>Evidence</th><th>Upper coverage</th><th>Lower coverage</th>
+<th>Paired bp (+ / −)</th></tr></thead><tbody id="evidence-rows"></tbody></table></div></section>
+<nav class="links" aria-label="Alignment data">
+<a id="cen-table" href="centromere_correspondence.tsv" hidden>Centromere correspondence (TSV)</a>
+<a id="local-table" href="local_centromere_evidence.tsv" hidden>Paired coverage (TSV)</a></nav>
+<script type="application/json" id="catalog">@@CATALOG@@</script>
+<script>
+(()=>{
+"use strict";
+const $=s=>document.getElementById(s), data=JSON.parse($("catalog").textContent), f=$("comparison");
+const key=(s,c,a,b)=>JSON.stringify([s,c,a,b]), nodes=new Map(), params=new URLSearchParams(location.hash.slice(1));
+const nf=n=>Number(n).toLocaleString("en-US"), name=s=>s.replace(/_/g," ");
+const range=w=>nf(w.start)+"–"+nf(w.end), short=(c)=>c.label===c.id?c.id:c.label+" ("+c.id+")";
+const colors=["#ecf2f6","#d3e5ef","#b2d3e6","#8cbdd7","#5ba0c4","#2c7ba5","#0f4c73"];
+const names=["0 (reported)","(0, 0.50)","[0.50, 0.60)","[0.60, 0.70)","[0.70, 0.80)","[0.80, 0.90)","[0.90, 1.00]"];
+const bin=z=>z===0?0:1+Number(z>=.5)+Number(z>=.6)+Number(z>=.7)+Number(z>=.8)+Number(z>=.9);
+const metric=new Map((data.metrics||[]).map(m=>[JSON.stringify([m.upper,m.lower]),m]));
+const context=new Map((data.context||[]).map(w=>[key(...w.window),w]));
+const measured=Boolean(data.metrics);
+$("coverage-control").hidden=$("cen-table").hidden=$("local-table").hidden=$("evidence-jump").hidden=!measured;
+$("evidence-jump").onclick=e=>{e.preventDefault();$("evidence").scrollIntoView({block:"start"})};
+$("sequence-control").hidden=!data.context;
+const activeLayer=()=>$("old").checked&&$("new").checked?"combined":$("new").checked?"anchored":$("old").checked?"paf":null;
+const originals=new Map(), originalTracks=new Map();
+for(const o of data.originals){
+  const center=key(...o.keys[1]);
+  originals.set(center,o);
+  o.keys.forEach((sig,i)=>originalTracks.set(key(...sig),o.tracks.filter(t=>t.row===o.rowIds[i])));
+}
+for(const s of data.species)for(const c of s.chroms)for(const w of c.windows){
+  const k=key(s.name,c.id,w.start,w.end);
+  nodes.set(k,{k,s,c,w,upper:new Map(),lower:new Map()});
+}
+function connection(from,dir,to,l){
+  if(!from[dir].has(to.k))from[dir].set(to.k,{partner:to,links:[],span:0});
+  const e=from[dir].get(to.k);
+  e.links.push(l);
+  e.span+=Math.min(l.ue-l.us,l.le-l.ls);
+}
+for(const l of data.links){
+  const u=nodes.get(key(l.upperSpecies,l.upperChr,...l.upperWindow)),
+        d=nodes.get(key(l.lowerSpecies,l.lowerChr,...l.lowerWindow));
+  connection(u,"lower",d,l);connection(d,"upper",u,l);
+}
+function options(el,values,wanted){
+  el.replaceChildren(...values.map(([v,label])=>new Option(label,v)));
+  if(values.some(([v])=>v===wanted))el.value=wanted;
+}
+function species(){return data.species.find(x=>x.name===$("species").value)}
+function chr(){return species().chroms.find(x=>x.id===$("chromosome").value)}
+function windows(keep){
+  const c=chr(), s=species();
+  const values=c.windows.map(w=>[key(s.name,c.id,w.start,w.end),
+    (w.anchorOnly?"50 kb projection / window":"Annotated window")+"  ·  "+range(w)+" bp"]);
+  options($("window"),values,keep);
+  $("window-control").hidden=values.length<=1;
+  partners();
+}
+function chromosomes(keep,win){
+  options($("chromosome"),species().chroms.map(c=>[c.id,short(c)]),keep);windows(win);
+}
+const order=new Map(data.species.map((s,i)=>[s.name,i]));
+const enabled=l=>$(l.evidence==="anchored"?"new":"old").checked;
+const activeSpan=e=>e.links.reduce((n,l)=>n+(enabled(l)?Math.min(l.ue-l.us,l.le-l.ls):0),0);
+function bestPartner(v,dir){
+  const scores=[...v[dir].values()].map(e=>[e,activeSpan(e)]);
+  scores.sort(([a,x],[b,y])=>y-x||a.partner.k.localeCompare(b.partner.k));
+  return scores[0]?.[1]>0?scores[0][0]:null;
+}
+function comparison(v,above,below){
+  const scope=$("scope").value==="all";
+  const chosen=new Map([[v.s.name,v]]),edges=[];
+  for(const [dir,step,initial] of [["upper",-1,above],["lower",1,below]]){
+    let current=v,e=initial;
+    while(e){
+      const p=e.partner;
+      if(order.get(p.s.name)!==order.get(current.s.name)+step)break;
+      if(!e.links.some(enabled))break;
+      chosen.set(p.s.name,p);
+      edges.push(step<0?[e,p,current]:[e,current,p]);
+      if(!scope)break;
+      current=p;
+      e=bestPartner(current,dir);
+    }
+  }
+  return {list:data.species.map(s=>chosen.get(s.name)||{s,missing:true}).filter(r=>scope||!r.missing),edges};
+}
+function partners(){
+  const v=nodes.get($("window").value);
+  for(const side of ["upper","lower"]){
+    const sorted=v?[...v[side].values()].sort((a,b)=>activeSpan(b)-activeSpan(a)||b.span-a.span||
+      a.partner.k.localeCompare(b.partner.k)):[];
+    const opts=sorted.map(({partner:p})=>[p.k,name(p.s.name)+" · "+short(p.c)+" · "+range(p.w)]);
+    opts.push(["",opts.length?"None":"No aligned window"]);
+    const orig=v?originals.get(v.k):null;
+    options($(side),opts,orig?key(...orig.keys[side==="upper"?0:2]):null);
+    $(side).disabled=!sorted.length;
+    $(side).parentElement.hidden=!sorted.length;
+  }
+  $("partners").hidden=$("upper").disabled&&$("lower").disabled;
+  draw();
+}
+function evidenceSummary(edges,tracks,indexes){
+  const rows=$("evidence-rows");
+  rows.replaceChildren();
+  $("evidence").hidden=!measured;
+  if(!measured)return;
+  const nameOf={paf:"Previous PAF",anchored:"50 kb realignment",combined:"Combined coverage"};
+  for(const [,u,l] of edges){
+    const m=metric.get(JSON.stringify([JSON.parse(u.k),JSON.parse(l.k)]));
+    if(!m)continue;
+    const selected=activeLayer();
+    const track=selected==="combined"?m.layers.combined:m.layers[selected];
+    for(const [kind,stats] of Object.entries(m.layers)){
+      if(kind==="combined"&&(!m.layers.paf||!m.layers.anchored||selected!=="combined"))continue;
+      if((kind==="paf"&&!$("old").checked)||(kind==="anchored"&&!$("new").checked))continue;
+      const tr=rows.insertRow();
+      tr.insertCell().textContent=name(u.s.name)+" "+u.c.label+" / "+name(l.s.name)+" "+l.c.label;
+      tr.insertCell().textContent=nameOf[kind];
+      stats.coveredBp.forEach((bp,i)=>{
+        const [start,end]=stats.scope[i], denom=end-start, cell=tr.insertCell();
+        cell.textContent=(100*bp/denom).toFixed(1)+"% · "+nf(bp)+" / "+nf(denom)+" bp";
+        const basis=document.createElement("small");basis.className="basis";
+        basis.textContent=m.scopes[i]+" · ["+nf(start)+", "+nf(end)+")";cell.append(basis);
+      });
+      tr.insertCell().textContent=stats.pairedByStrand?stats.pairedByStrand.map(nf).join(" / "):"—";
+    }
+    if(!track||!$("coverage").checked)continue;
+    [u,l].forEach((r,i)=>{
+      const palette=["#edf1f0","#c4ddd7","#8bbcaf","#4c9889","#1c6d63"];
+      const items=track.bins[i].map(([start,end,v])=>({
+        start,end,color:palette[Math.min(4,Math.ceil(v*4))],
+        label:v===0?"0%":v<=.25?"(0, 25%]":v<=.5?"(25, 50%]":v<=.75?"(50, 75%]":"(75, 100%]",
+        source:(100*v).toFixed(1)+"% paired in this bin; "+name(i===0?l.s.name:u.s.name)}));
+      tracks.push({row:indexes.get(r.s.name),name:"Paired coverage with "+name(i===0?l.s.name:u.s.name),
+        legendName:"Paired coverage / 20 kb",items});
+    });
+  }
+  if(!rows.children.length){
+    const cell=rows.insertRow().insertCell();cell.colSpan=5;cell.textContent="No paired sequence evidence in this selection.";
+  }
+}
+function draw(){
+  const v=nodes.get($("window").value);
+  if(!v){
+    f.hidden=true;$("evidence").hidden=true;
+    $("focus-status").textContent="No supplied complex-region window for this chromosome.";
+    return;
+  }
+  f.hidden=false;
+  document.getElementById("openCentromere").href="@@DETAIL@@#"+new URLSearchParams({id:v.w.candidateId});
+  const above=v.upper.get($("upper").value),below=v.lower.get($("lower").value);
+  const orig=originals.get(v.k),description=name(v.s.name)+" · "+short(v.c);
+  const updateUrl=()=>{try{history.replaceState(null,"","#"+new URLSearchParams({
+    s:v.s.name,c:v.c.id,w:v.w.start,scope:$("scope").value}));}catch{}};
+  if(false&&!measured&&$("scope").value==="local"&&orig&&$("old").checked&&!$("new").checked&&
+      above?.partner.k===key(...orig.keys[0])&&below?.partner.k===key(...orig.keys[2])){
+    $("focus-status").textContent=description+" · Original comparison "+orig.id+" · "+orig.links+" links · "+nf(orig.items)+" annotations";
+    f.srcdoc=orig.html;
+    updateUrl();
+    return;
+  }
+  const {list,edges}=comparison(v,above,below);
+  const indexes=new Map(list.map((r,i)=>[r.s.name,"r"+i]));
+  const rows=list.map(r=>r.missing?{id:indexes.get(r.s.name),label:name(r.s.name),chrom:"",start:0,end:1,missing:true}:
+    {id:indexes.get(r.s.name),label:name(r.s.name)+" · "+r.c.label,chrom:r.c.id,start:r.w.start,end:r.w.end,
+     initialReversed:(data.initialTurns?.[r.s.name]||[]).includes(r.c.id)});
+  const tracks=[];
+  for(const r of list){
+    if(r.missing)continue;
+    const row=indexes.get(r.s.name), w=r.w;
+    const items=(w.tiles||[]).filter(([a,b,z])=>Number.isFinite(z)&&z>=0&&z<=1&&a<w.end&&w.start<b)
+      .map(([a,b,z])=>({start:Math.max(a,w.start),end:Math.min(b,w.end),label:names[bin(z)],
+                       color:colors[bin(z)],source:"Annotated window score: "+z}));
+    for(const t of w.importedTracks||[])tracks.push({...t,row});
+    const known=originalTracks.get(r.k),computed=context.get(r.k);
+    if(known)for(const original of known){
+      if(data.context&&["GC content / 10 kb","Assembly gaps (N runs)"].includes(original.name)&&!$("sequence").checked)continue;
+      tracks.push({...original,row});
+    }
+    else if(items.length)tracks.push({row,name:"EasyCen periodicity (0-1)",role:"primary",items});
+    const annotations=[
+      ["Centromere interval",w.candidate&&!known?[w.candidate]:[],"#925c91"],
+      ["Flank anchors",$("new").checked?w.anchors||[]:[],"#147a6a"],
+      ["Projected interval",$("new").checked?w.projections||[]:[],"#9b6e27"]];
+    for(const [t,spans,color] of annotations){
+      const features=spans.filter(([a,b])=>a<w.end&&w.start<b)
+        .map(([a,b])=>({start:Math.max(a,w.start),end:Math.min(b,w.end),label:t,color}));
+      if(features.length)tracks.push({row,name:t,items:features});
+    }
+    if(computed&&$("sequence").checked)for(const t of computed.tracks){
+      if(!known?.some(k=>k.name===t.name))tracks.push({...t,row});
+    }
+  }
+  const links=[];
+  for(const [e,upper,lower] of edges){
+    for(const l of e.links){
+      if(!enabled(l))continue;
+      links.push({kind:"alignment",upper:indexes.get(upper.s.name),lower:indexes.get(lower.s.name),
+        us:l.us,ue:l.ue,ls:l.ls,le:l.le,strand:l.strand,source:l.source,source_line:l.source_line,identity:l.identity,mapq:l.mapq,evidence:l.evidence});
+    }
+  }
+  evidenceSummary(edges,tracks,indexes);
+  const supported=rows.filter(r=>!r.missing).length;
+  $("focus-status").textContent=description+" · "+range(v.w)+" bp · "+
+    ($("scope").value==="all"?supported+" / "+data.species.length+" windows assigned · ":"")+
+    (links.length?nf(links.length)+" visible alignment fragments":"No visible alignment in the selected window and layers");
+  const safe=JSON.stringify({title:description,combined_evidence:false,rows,tracks,links,stats:{
+    focalChromosome:v.c.id,focalWindow:[v.w.start,v.w.end],coordinateSystem:"0-based, half-open",
+    previousPAF:links.filter(l=>l.evidence==="paf").length,flankRealignment:links.filter(l=>l.evidence==="anchored").length}})
+      .replace(/</g,"\\u003c");
+  f.srcdoc=data.frame[0]+safe+data.frame[1];
+  updateUrl();
+}
+let ro;
+f.onload=()=>{
+  if(ro)ro.disconnect();
+  const d=f.contentDocument;
+  if(!d||!d.body)return;
+  if(innerWidth>=1600&&d.getElementById("zoom")?.textContent==="1×"){
+    d.getElementById("plus").click();
+    d.getElementById("viewport").scrollLeft=0;
+  }
+  const resize=()=>{f.style.height=Math.ceil(d.body.getBoundingClientRect().height+8)+"px"};
+  ro=new ResizeObserver(resize);ro.observe(d.body);resize();
+};
+$("species").onchange=()=>chromosomes();
+$("chromosome").onchange=()=>windows();
+$("window").onchange=partners;
+for(const id of ["scope","upper","lower","old","new","coverage","sequence"])$(id).onchange=draw;
+if(params.get("scope")==="local")$("scope").value="local";
+const preferred=data.species[0].name;
+options($("species"),data.species.map(s=>[s.name,name(s.name)]),params.get("s")||preferred);
+const def=params.get("c")||"";
+const old=species().chroms.find(c=>c.id===def)?.windows.find(w=>String(w.start)===params.get("w"));
+chromosomes(def,old?key(species().name,def,old.start,old.end):null);
+})();
+</script></body></html>

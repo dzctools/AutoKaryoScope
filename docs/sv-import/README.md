@@ -6,7 +6,7 @@ Import completed structural-variant results into AutoKaryoScope without rerunnin
 
 [Caller arguments](#caller-specific-arguments) | [Commands](#complete-commands) | [Multiple files](#several-files-or-callers) | [Multiple pairs](#several-assembly-pairs) | [File structures](#file-contents-and-coordinates) | [Input checklist](#input-checklist)
 
-> **Software availability:** this guide describes the prepared local software, not the older source currently on GitHub main. The initial importer is implemented in revision `cdf9014`; the additional assembly-caller formats below are present in the subsequent local working tree and are not yet a published release. Publishing this documentation does not publish those code changes.
+> **Software availability:** AutoKaryoScope v1.3.0rc15 includes the import formats below. Run `AutoKaryoScope --help-all` to see the formats supported by your installation.
 
 ## Two different workflows
 

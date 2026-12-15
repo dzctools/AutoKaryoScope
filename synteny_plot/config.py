@@ -43,15 +43,19 @@ DEFAULT_COLORS = {
     ],
     "sv_colors": {
         "SYN": "#b0b0b0",
-        "INV": "#9ca3af",
-        "FRAG_INV": "#9ca3af",
+        "INV": "#dc2626",
+        "FRAG_INV": "#f97316",
+        "INV_LIKE": "#007c91",
         "FUSION": "#dc2626",
+        "PARTNER_SWITCH": "#bd2828",
+        "RECIPROCAL_TRANSLOCATION_LIKE": "#8a4900",
         "TRANS": "#dc2626",
         "INS": "#16a34a",
         "DEL": "#f59e0b",
         "INS_DEL": "#0d9488",
         "OTHER": "#64748b",
     },
+    "centromere": {"marker": "#FFD43B", "link": "#BD1264"},
 }
 
 
@@ -70,11 +74,13 @@ CONFIG_TEMPLATE = {
         "min_line_width": 0.45,
         "max_line_width": 3.0,
         "wide_ribbon_threshold": 300,
+        "centromeres": None,
         "min_chr_len": 3000000,
         "min_block": 50000,
         "min_mapq": 60,
         "min_identity": 0.90,
         "min_pair_aln": 10000000,
+        "seed": 0,
         "max_partners_per_chr": 4,
         "partner_cap_mode": "both",
         "final_noise_filter": True,
@@ -97,7 +103,7 @@ def deep_merge(base, override):
 
 def load_user_config(path):
     if not path:
-        return {"parameters": {}, "colors": deepcopy(DEFAULT_COLORS)}
+        return {"parameters": {}, "colors": deepcopy(DEFAULT_COLORS), "advanced": {}}
 
     cfg_path = Path(path).expanduser().resolve()
     data = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -110,7 +116,7 @@ def load_user_config(path):
         raise ValueError("Config field 'parameters' must be a JSON object")
     if not isinstance(colors, dict):
         raise ValueError("Config field 'colors' must be a JSON object")
-    return {"parameters": parameters, "colors": colors}
+    return {"parameters": parameters, "colors": colors, "advanced": data.get("advanced", {})}
 
 
 def write_config_template(path):

@@ -1,3 +1,3 @@
-"""AutoKaryoScope interactive chromosome-scale synteny visualization package."""
+"""AutoKaryoScope interactive chromosome-scale synteny visualization."""
 
-__version__ = "1.0.3"
+__version__ = "1.3.0rc15"

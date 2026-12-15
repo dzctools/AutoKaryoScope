@@ -21,7 +21,7 @@ AutoKaryoScope is a Python toolkit for drawing pairwise and multi-genome synteny
 | Two or more ordered assemblies | Focus regions and reverse chromosome orientation | SVG, PNG and PDF |
 | Reuse PAF or align FASTA with minimap2 | Inspect alignment coordinates and SV-colored links | Interactive HTML and tabular reports |
 
-The opening graphic is a schematic, not an experimental result. Commands for prepared, unpublished source revisions are explicitly marked below.
+The opening graphic is a schematic, not an experimental result. [AutoKaryoScope v1.3.0rc15](https://github.com/dzctools/AutoKaryoScope/releases/tag/v1.3.0rc15) is a release candidate and requires Python 3.10 or newer.
 
 ---
 
@@ -43,11 +43,7 @@ conda env create -f environment.yml
 conda activate synteny_plot
 ```
 
-Install the package in editable mode:
-
-```bash
-pip install -e .
-```
+The environment installs AutoKaryoScope in editable mode. Run `AutoKaryoScope --version` to check the installation.
 
 Unless necessary, please use the default parameters whenever possible. AutoKaryoScope uses one unified input style for both two-genome and multi-genome analyses: provide two or more files with `--genomes`, and provide adjacent PAF files with `--pafs`.
 
@@ -107,7 +103,7 @@ Open the output HTML file in a browser:
 autokaryoscope_out/<prefix>.multi_synteny.html
 ```
 
-The SV-caller example below targets prepared revision `8b9f0ec`; SV-file import requires `cdf9014`. The centromere workflow described below targets the newer **rc15 candidate**, revision `1475eda`. These source updates have not yet been published in this repository. Updating this README does not update the software.
+### Structural variants
 
 Run SV callers and load existing centromere annotations:
 
@@ -125,11 +121,11 @@ python AutoKaryoScope.py \
   --centromeres centromeres.tsv
 ```
 
-Supported SV callers in the prepared revision include `autokys` (built-in candidate screening), `syri`, and `svim-asm`. Repeat `--sv-caller` to run multiple callers; results are retained separately, not merged into consensus calls. Install external callers and their dependencies separately.
+Supported SV callers include `autokys` (built-in candidate screening), `syri`, and `svim-asm`. Repeat `--sv-caller` to run multiple callers; results are retained separately, not merged into consensus calls. Install external callers and their dependencies separately.
 
 ### Centromere analysis
 
-**rc15 candidate only:** centromere analysis is opt-in. Choose one of the following:
+Centromere analysis is opt-in. Choose one of the following:
 
 ```bash
 # Synteny only; skip centromere analysis
@@ -154,7 +150,9 @@ B	chr1	1200000	2800000
 
 `species` must match the assembly labels and `sequence_id` the corresponding FASTA sequence ID. Coordinates are **0-based and half-open**. With labels `G1,G2,G3,G4` in the four-genome command above, replace `A` and `B` accordingly. For FAI/BED inventories with existing PAF files, the candidate retains legacy coordinate-only behavior; FASTA is needed for sequence-based heatmaps. EasyCen candidates are predictions, not confirmed centromere locations.
 
-You can plot existing SV results without rerunning the caller (requires prepared source revision `cdf9014`):
+### Import existing SV results
+
+You can plot existing SV results without rerunning the caller:
 
 ```bash
 AutoKaryoScope --genomes A.fa B.fa --sv-caller-file variants.vcf --sv-caller-file-format svim-asm-vcf -o result
@@ -343,7 +341,7 @@ channels:
   - conda-forge
   - defaults
 dependencies:
-  - python>=3.8
+  - python>=3.10
   - minimap2
   - pip
   - pip:
@@ -494,9 +492,7 @@ The initialization step is designed to start from reliable chromosome-scale matc
 
 ## ASA Redesign: Release Candidate
 
-> **Availability:** the descriptions and `--asa-method` options in this section refer to the local **1.3.0rc13 final candidate**, revision `11a4eb2`. This candidate has not been published in this repository; the current GitHub software does not yet provide these options. Updating this README does not change the installed software.
-
-AutoKyS selects alignment blocks separately for each adjacent genome pair. The candidate provides three approaches:
+AutoKyS selects alignment blocks separately for each adjacent genome pair. Version 1.3.0rc15 includes these three approaches:
 
 | Mode | Role | Method |
 | --- | --- | --- |
@@ -504,7 +500,7 @@ AutoKyS selects alignment blocks separately for each adjacent genome pair. The c
 | `information-constrained` | Experimental | Deduplicates redundant alignment evidence and searches threshold combinations subject to information-retention and independent local-alignment protection constraints. |
 | `synteny-constrained` | Experimental | Adds a dominant-pair skeleton proposal to the same constrained search, while considering alternatives across chromosome pairs and protected alignments outside the skeleton. |
 
-Use a mode explicitly with the candidate software:
+Select a mode explicitly:
 
 ```bash
 AutoKaryoScope --genomes A.fa B.fa --pafs AB.paf --asa-method synteny-constrained -o result

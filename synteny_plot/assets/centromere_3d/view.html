@@ -1,0 +1,44 @@
+<section id="three-panel" role="tabpanel" aria-labelledby="tab-three" hidden>
+<style>
+#three-panel{--three-candidate:#7560a3;--three-trf:#087f8c;--three-repeat:#c75c75;--three-other:#577c38}
+#three-panel .three-tools{gap:7px 12px}#three-panel button{min-height:32px}
+#three-panel button.icon{width:34px;height:32px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+#three-panel button.icon svg{width:18px;height:18px;max-width:100%}
+#three-panel .three-mode{display:inline-flex;gap:0}#three-panel .three-mode button{border-radius:0}
+#three-panel [aria-pressed=true]{background:#e5f3f0;border-color:#147268;color:#115c54}
+#three-partner{max-width:min(570px,65vw)}#three-layers,#three-track-layers{display:flex;flex-wrap:wrap;gap:6px 15px;max-height:120px;overflow:auto}
+#three-panel .three-layer-list label{font-size:12px;overflow-wrap:anywhere;align-items:flex-start}#three-panel .three-layer-list input{accent-color:#15655b}
+#three-panel .three-layer-list i{display:inline-block;width:11px;height:11px;margin-top:3px;flex-shrink:0;border:1px solid #78858b}
+#three-stage{height:430px;min-height:280px;width:100%;position:relative;overflow:hidden;background:#f7f9fa;border-bottom:1px solid #dce3e5}
+#three-canvas{width:100%;height:100%;display:block;touch-action:none;outline-offset:-3px}
+#three-labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+#three-labels span{position:absolute;font:11px/1.25 Arial,Helvetica,sans-serif;background:#ffffffeb;padding:2px 4px;border-radius:2px;white-space:nowrap;max-width:220px;overflow:hidden;text-overflow:ellipsis}
+#three-labels .three-axis{font-variant-numeric:tabular-nums;transform:translate(-50%,3px)}
+#three-labels .three-locus{font-weight:600;transform:translate(0,-100%)}
+#three-fallback{height:100%;overflow:auto;padding:8px}#three-fallback svg{width:100%;height:auto;min-width:280px;max-width:100%}
+#three-status,#three-missing,#three-selection,#three-loci{overflow-wrap:anywhere;min-width:0}
+#three-status,#three-missing{font-size:12px}#three-missing:empty{display:none}
+#three-loci{display:grid;gap:3px;font-size:12px;font-variant-numeric:tabular-nums}
+#three-selection{min-height:34px;padding:8px 14px;border-bottom:1px solid #e4e8e9;font-size:12px}
+#three-record-table{table-layout:fixed;min-width:0}#three-record-table td,#three-record-table th{padding:5px 6px;max-width:none}
+#three-record-table th:nth-child(1){width:20%}#three-record-table th:nth-child(2){width:30%}
+#three-record-table td{word-break:break-word}#three-record-table button{padding:2px 5px;text-align:left;width:100%;overflow-wrap:anywhere}
+#three-panel .three-note{font-size:12px;margin-left:auto;color:#526369}
+#three-layer-options{padding-top:6px;padding-bottom:6px}#three-layer-options>summary{margin-bottom:5px}
+@media(min-width:601px){#three-layer-options>summary{display:none}}
+@media(max-width:600px){#three-stage{height:350px}#three-panel .three-note{margin-left:0}#three-layers{max-height:105px}#three-labels span{font-size:10px;max-width:145px}#three-selection{padding:7px 9px}#three-record-table{font-size:11px}}
+</style>
+<div class="band tools three-tools">
+<label>Pair <select id="three-partner" aria-label="3D comparison pair"></select></label>
+<div class="three-mode" role="group" aria-label="Pointer mode"><button id="three-rotate" class="icon" title="Rotate" aria-label="Rotate" aria-pressed="true">&#8635;</button><button id="three-pan" class="icon" title="Pan" aria-label="Pan" aria-pressed="false">&#8596;</button></div>
+<button id="three-zoom-in" class="icon" title="Zoom in" aria-label="Zoom in">+</button><button id="three-zoom-out" class="icon" title="Zoom out" aria-label="Zoom out">&#8722;</button><button id="three-reset" class="icon" title="Reset camera" aria-label="Reset camera">&#8634;</button><button id="three-export" class="icon" title="Export visible figure" aria-label="Export visible figure">&#8595;</button>
+<span class="three-note">Coordinate schematic, not chromosome structure</span>
+</div>
+<details id="three-layer-options" class="band" open><summary>Layers and coordinates</summary><div id="three-loci"></div><div id="three-layers" class="three-layer-list" role="group" aria-label="Track categories"></div><details id="three-other-tracks"><summary>Other annotation tracks</summary><div id="three-track-layers" class="three-layer-list" role="group" aria-label="Other annotation tracks"></div></details></details>
+<div class="band"><p id="three-track-note" class="fine" hidden>Track bars show record spans, not quantitative heights; reported values remain in each record.</p><p id="three-missing" class="status"></p></div>
+<div id="three-stage"><canvas id="three-canvas" tabindex="0" aria-label="Sequence coordinate tracks in 3D" aria-describedby="three-status"></canvas><div id="three-labels" aria-hidden="true"></div><div id="three-fallback" hidden></div></div>
+<div id="three-selection" aria-live="polite">No record selected</div>
+<div class="band"><p id="three-status" role="status"></p><span class="fine">0-based, half-open. Layer spacing is arbitrary; PAF envelopes do not establish orthology.</span><button id="three-retry" hidden>Retry 3D</button></div>
+<details id="three-records" class="band"><summary>Evidence records</summary><div class="tools"><label>Search <input id="three-search" type="search" aria-label="Search 3D evidence"></label><button id="three-tsv" title="Export all matching records">&#8595; TSV</button><output id="three-record-count"></output></div><table id="three-record-table"></table><div class="pagination"><button id="three-prev" class="icon" title="Previous records" aria-label="Previous records">&#8592;</button><output id="three-page"></output><button id="three-next" class="icon" title="Next records" aria-label="Next records">&#8594;</button></div></details>
+<script id="three-vendor" type="application/octet-stream">@@VENDOR_3D@@</script>
+</section>

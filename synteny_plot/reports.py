@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """TSV report writers."""
 
+import json
 from pathlib import Path
 
 from .filters import count_chr_pair_blocks, summarize_chr_pair_dominance
@@ -12,7 +13,7 @@ def write_blocks_tsv(blocks, path):
             "pair\tupper_genome\tlower_genome\t"
             "upper_chr\tupper_start\tupper_end\tupper_len\t"
             "lower_chr\tlower_start\tlower_end\tlower_len\t"
-            "strand\taln_len\tidentity\tmapq\tsv_type\tsv_confidence\tsv_description\n"
+            "strand\taln_len\tidentity\tmapq\tsv_type\tsv_confidence\tsv_description\tsv_event_ids\tdisplay_status\tassessment_status\tassessment_reasons_json\n"
         )
         for b in blocks:
             out.write(
@@ -20,8 +21,10 @@ def write_blocks_tsv(blocks, path):
                 f"{b['upper']}\t{b['upperStart']}\t{b['upperEnd']}\t{b['upperLen']}\t"
                 f"{b['lower']}\t{b['lowerStart']}\t{b['lowerEnd']}\t{b['lowerLen']}\t"
                 f"{b['strand']}\t{b['alnLen']}\t{b['identity']:.5f}\t{b['mapq']}\t"
-                f"{b.get('svType', 'SYN')}\t{b.get('svConfidence', '')}\t"
-                f"{str(b.get('svDescription', '')).replace(chr(9), ' ')}\n"
+                f"{b.get('svType', 'UNCLASSIFIED')}\t{b.get('svConfidence', '')}\t"
+                f"{str(b.get('svDescription', '')).replace(chr(9), ' ')}\t"
+                f"{','.join(b.get('svEventIds') or [])}\t{b.get('displayStatus','normal')}\t{b.get('assessmentStatus','NOT_CALLED')}\t"
+                f"{json.dumps(b.get('assessmentReasons',[]),separators=(',',':'))}\n"
             )
 
 
@@ -299,6 +302,11 @@ def write_auto_tune_report(history, path):
         "chr_fill_target", "chr_fill_min", "chr_fill_mean",
         "chr_fill_pass_fraction", "chr_fill_pass_count", "chr_fill_total_chr",
         "coverage", "score",
+        "seed", "score_kind", "score_direction", "score_comparison_scope", "absolute_score",
+        "nonempty", "block_target_reached", "target_semantics", "noise_ratio_scope",
+        "current_score", "current_blocks", "current_scored_blocks", "current_nonempty", "current_target_reached",
+        "historical_best_score", "historical_best_round", "historical_best_blocks", "historical_best_scored_blocks",
+        "auto_noise_filter", "auto_noise_continuity_gap", "auto_noise_borderline_ratio", "auto_noise_never_filter_to_zero",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -397,6 +405,7 @@ def write_preset_selection_report(preset_results, selected_preset, path):
         "chr_fill_pass_fraction", "chr_fill_pass_count", "chr_fill_total_chr",
         "score", "coverage", "min_block", "min_identity", "min_mapq",
         "min_pair_aln", "min_pair_blocks", "max_partners_per_chr", "partner_cap_mode", "selected",
+        "seed", "nonempty", "mean_union_fill_common_inventory", "matched_chr_fraction_common_inventory",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -413,6 +422,10 @@ def write_preset_selection_report(preset_results, selected_preset, path):
                 "dropped_partner_blocks": len(x.get("dropped_partner_blocks", [])),
                 "tuned_blocks": len(x.get("blocks", [])),
                 "target_blocks": target,
+                "seed": bp.get("seed", ""),
+                "nonempty": int(bool(x.get("blocks"))),
+                "mean_union_fill_common_inventory": x.get("preset_metrics", {}).get("mean_union_fill", ""),
+                "matched_chr_fraction_common_inventory": x.get("preset_metrics", {}).get("matched_chromosome_fraction", ""),
                 "reached_target": int(x.get("target_reached", len(x.get("blocks", [])) >= target if target > 0 else 0)),
                 "fill_mode_block_threshold": bp.get("fill_mode_block_threshold", ""),
                 "score_mode": bp.get("score_mode", ""),
@@ -442,10 +455,14 @@ def write_sv_summary_tsv(sv_events, path):
     fields = [
         "sv_type", "pair", "ref_chr", "ref_pos", "qry_chr", "qry_pos",
         "size", "confidence", "block_count", "description",
+        "event_id", "direction", "ref_start", "ref_end", "qry_start", "qry_end",
+        "evidence",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
         for e in sv_events:
             d = e.to_dict()
-            row = [str(d.get(f, "")) for f in fields]
+            d["evidence"] = json.dumps(d.get("evidence", {}), sort_keys=True, separators=(",", ":"))
+            row = [str(d[f]).replace("\t", " ").replace("\n", " ") if d.get(f) is not None else ""
+                   for f in fields]
             out.write("\t".join(row) + "\n")

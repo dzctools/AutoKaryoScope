@@ -6,12 +6,54 @@ from collections import defaultdict
 
 from .utils import natural_key
 
+
+def known_mapq(value):
+    """Return a defined PAF MAPQ, or None (255 means unavailable, not best)."""
+    try:
+        value = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if 0 <= value < 255 else None
+
+
+def mapq_rank(value):
+    """Rank unavailable MAPQ below every defined value, including zero."""
+    value = known_mapq(value)
+    return -1 if value is None else value
+
+
+def passes_mapq(value, minimum):
+    """A disabled threshold retains unknowns; a positive one needs evidence."""
+    value = known_mapq(value)
+    return minimum <= 0 or (value is not None and value >= minimum)
+
+
+def interval_union_length(intervals, length=None):
+    """Covered bases in half-open intervals, optionally clipped to [0, length)."""
+    spans = []
+    for start, end in intervals:
+        start, end = int(start), int(end)
+        if length is not None:
+            start, end = max(0, start), min(max(0, int(length)), end)
+        if end > start:
+            spans.append((start, end))
+    total = 0
+    right = None
+    for start, end in sorted(spans):
+        if right is None or start > right:
+            total += end - start
+        elif end > right:
+            total += end - right
+        right = end if right is None else max(end, right)
+    return total
+
+
 def filter_blocks_basic(blocks, min_block=0, min_mapq=0, min_identity=0.0):
     """Apply only single-alignment filters to already parsed PAF blocks."""
     return [
         b for b in blocks
         if b["alnLen"] >= min_block
-        and b["mapq"] >= min_mapq
+        and passes_mapq(b.get("mapq"), min_mapq)
         and b["identity"] >= min_identity
     ]
 
@@ -338,12 +380,14 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
 
         aln_lens = [int(b.get("alnLen", 0) or 0) for b in vals]
         identities = [float(b.get("identity", 0.0) or 0.0) for b in vals]
-        mapqs = [int(b.get("mapq", 0) or 0) for b in vals]
+        mapqs = [known_mapq(b.get("mapq")) for b in vals]
+        defined_mapqs = [q for q in mapqs if q is not None]
+        unknown_mapq_count = len(mapqs) - len(defined_mapqs)
         aln_sum = sum(aln_lens)
         max_aln = max(aln_lens) if aln_lens else 0
         median_aln = sorted(aln_lens)[len(aln_lens) // 2] if aln_lens else 0
         min_obs_identity = min(identities) if identities else 0.0
-        min_obs_mapq = min(mapqs) if mapqs else 0
+        min_obs_mapq = min(defined_mapqs) if defined_mapqs else None
 
         protected = key in dominant_keys
         single_block_noise = (len(vals) == 1 and not protected)
@@ -354,7 +398,7 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
         )
         borderline_quality = (
             (min_identity > 0 and min_obs_identity <= min(1.0, min_identity + 0.02))
-            or (min_mapq > 0 and min_obs_mapq <= min_mapq + 5)
+            or (min_mapq > 0 and (unknown_mapq_count > 0 or min_obs_mapq <= min_mapq + 5))
         )
 
         reasons = []
@@ -391,6 +435,7 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
             "max_aln": max_aln,
             "min_obs_identity": min_obs_identity,
             "min_obs_mapq": min_obs_mapq,
+            "unknown_mapq_count": unknown_mapq_count,
             "status": status,
             "reason": ";".join(reasons),
         })
@@ -426,6 +471,7 @@ def _block_signature(b):
 
 def _fill_chr_pair_stat(blocks):
     stat = count_chr_pair_blocks(blocks)
+    intervals = defaultdict(lambda: {"upper": [], "lower": []})
     for x in stat.values():
         x["upper_span_sum"] = 0
         x["lower_span_sum"] = 0
@@ -441,9 +487,14 @@ def _fill_chr_pair_stat(blocks):
         x["lower_span_sum"] += lower_span
         x["upperLen"] = max(int(x.get("upperLen", 0) or 0), int(b.get("upperLen", 0) or 0))
         x["lowerLen"] = max(int(x.get("lowerLen", 0) or 0), int(b.get("lowerLen", 0) or 0))
-    for x in stat.values():
-        x["upper_fill_rate"] = min(1.0, x["upper_span_sum"] / max(1, int(x.get("upperLen", 0) or 0)))
-        x["lower_fill_rate"] = min(1.0, x["lower_span_sum"] / max(1, int(x.get("lowerLen", 0) or 0)))
+        for axis in ("upper", "lower"):
+            intervals[key][axis].append((b.get(axis + "Start", 0) or 0, b.get(axis + "End", 0) or 0))
+    for key, x in stat.items():
+        for axis in ("upper", "lower"):
+            length = int(x.get(axis + "Len", 0) or 0)
+            x[axis + "_covered_bp"] = interval_union_length(intervals[key][axis], length)
+            x[axis + "_fill_rate"] = x[axis + "_covered_bp"] / max(1, length)
+        x["fill_method"] = "interval_union"
         x["max_fill_rate"] = max(x["upper_fill_rate"], x["lower_fill_rate"])
     return stat
 

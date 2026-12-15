@@ -12,4 +12,4 @@ Read the **[SV result import guide](sv-import/README.md)** for:
 - Coordinate conventions, missing values and common input errors.
 - Multiple callers, display behavior and output reports.
 
-The guide explicitly identifies prepared local features that are not yet included in the older software currently published on GitHub. A documentation update alone does not install those features.
+The import options in this guide are included in AutoKaryoScope v1.3.0rc15. Check your installation with `AutoKaryoScope --version`.
