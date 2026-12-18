@@ -85,7 +85,7 @@ def adjacent_pair_coverage(blocks, n_genomes):
 def clone_args_with_target(args, target_blocks):
     """Clone argparse Namespace but replace target_blocks for per-pair tuning."""
     d = vars(args).copy()
-    d["target_blocks"] = max(1, int(target_blocks))
+    d["target_blocks"] = max(0, int(target_blocks))
     return argparse.Namespace(**d)
 
 
@@ -113,8 +113,7 @@ def drawing_rank(block):
 def apply_drawing_caps(blocks, args, n_genomes):
     """Apply independent hard limits after filtering, including constrained ASA.
 
-    The guided optimizer may already stop at the block limit. Constrained
-    methods solve their retention problem on the complete admitted input.
+    ASA search and preset selection are complete before limits apply.
     Zero targets disable that particular limit and never imply a one-block cap.
     """
     pair_limit = args.block_limit if args.block else 0
@@ -356,15 +355,14 @@ def _is_non_continuous_chr_pair(blocks, continuity_gap_bp):
             block_tiebreak(b),
         ),
     )
-    continuous_links = 0
     for prev, cur in zip(vals, vals[1:]):
         upper_gap = max(0, int(cur.get("upperStart", 0) or 0) - int(prev.get("upperEnd", 0) or 0))
         lower_gap_forward = abs(int(cur.get("lowerStart", 0) or 0) - int(prev.get("lowerEnd", 0) or 0))
         lower_gap_reverse = abs(int(cur.get("lowerEnd", 0) or 0) - int(prev.get("lowerStart", 0) or 0))
         lower_gap = min(lower_gap_forward, lower_gap_reverse)
         if upper_gap <= continuity_gap_bp and lower_gap <= continuity_gap_bp:
-            continuous_links += 1
-    return continuous_links == 0
+            return False
+    return True
 
 
 def filter_non_dominant_noise_by_dominant_pairs(blocks,
@@ -372,9 +370,10 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
                                                 pair_params=None,
                                                 continuity_gap_bp=5_000_000,
                                                 borderline_ratio=1.25,
-                                                never_filter_to_zero=True):
+                                                never_filter_to_zero=True,
+                                                protected_ids=(), recovered_ids=()):
     """
-    Final drawing-only noise cleanup using initialization-time dominant pairs.
+    Noise cleanup using initialization-time dominant pairs.
 
     A chromosome-pair is protected if it was selected as a dominant relationship
     during initialization. Non-dominant single-block pairs are removed directly.
@@ -454,7 +453,13 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
 
         status = "kept"
         if reasons and reasons[0].startswith("drop_"):
-            status = "dropped"
+            rescued = sum(b.get("alignmentId") in protected_ids for b in vals)
+            extra = sum(b.get("alignmentId") in recovered_ids for b in vals) if recovered_ids else 0
+            status = "dropped" if not (rescued + extra) else "kept" if rescued + extra == len(vals) else "partial"
+            if extra:
+                reasons.append(f"local_recovery={extra}/{len(vals)}")
+            if rescued:
+                reasons.append(f"local_protection={rescued}/{len(vals)}")
         else:
             keep.add(key)
 
@@ -483,7 +488,8 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
             "reason": ";".join(reasons),
         })
 
-    kept_blocks = [b for b in blocks if (int(b["pair"]), b["upper"], b["lower"]) in keep]
+    kept_blocks = [b for b in blocks if (int(b["pair"]), b["upper"], b["lower"]) in keep
+                   or b.get("alignmentId") in protected_ids or b.get("alignmentId") in recovered_ids]
     dropped_count = sum(1 for x in report if x["status"] == "dropped")
 
     if not kept_blocks and never_filter_to_zero:
@@ -748,7 +754,7 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
     Remove tiny off-target chromosome-pair links using relative dominance, not a hard absolute cutoff.
 
     Keep a chr-pair if:
-      1. it is within the top N partners for both chromosomes, and
+      1. it is within the top N partners for both chromosomes (zero disables ranking), and
       2. its aligned length is at least weak_pair_ratio of the dominant partner
          from both the upper and lower chromosome perspectives, and
       3. it has at least min_pair_blocks blocks.
@@ -759,7 +765,7 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
         return blocks, [], {"status": "empty_input", "kept_pairs": 0, "dropped_pairs": 0}
 
     weak_pair_ratio = max(0.0, float(weak_pair_ratio))
-    max_partners_per_chr = max(1, int(max_partners_per_chr))
+    max_partners_per_chr = max(0, int(max_partners_per_chr))
     min_pair_blocks = max(1, int(min_pair_blocks))
 
     stat = summarize_chr_pair_dominance(blocks)
@@ -770,9 +776,9 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
         reasons = []
         if x["block_count"] < min_pair_blocks:
             reasons.append(f"block_count<{min_pair_blocks}")
-        if x["upper_rank"] > max_partners_per_chr:
+        if max_partners_per_chr and x["upper_rank"] > max_partners_per_chr:
             reasons.append(f"upper_rank>{max_partners_per_chr}")
-        if x["lower_rank"] > max_partners_per_chr:
+        if max_partners_per_chr and x["lower_rank"] > max_partners_per_chr:
             reasons.append(f"lower_rank>{max_partners_per_chr}")
         if x["upper_ratio"] < weak_pair_ratio:
             reasons.append(f"upper_ratio<{weak_pair_ratio}")

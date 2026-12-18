@@ -111,12 +111,13 @@ class DrawingCaps(unittest.TestCase):
             args.max_blocks = 1
             self.assertEqual(len(apply_drawing_caps(self.multi, args, 3)), 1)
 
-    def test_guided_optimizer_cap_tie(self):
+    def test_guided_cap_applies_after_search(self):
         args = settings(block=True)
         a = auto_tune_paf_filters(self.rows, args)[0]
         b = auto_tune_paf_filters(self.rows[::-1], args)[0]
-        self.assertEqual(len(a), 2)
+        self.assertEqual(len(a), 4)
         self.assertEqual(a, b)
+        self.assertEqual(len(apply_drawing_caps(a, args, 2)), 2)
 
 
 class ConstrainedReports(unittest.TestCase):

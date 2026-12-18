@@ -16,7 +16,7 @@ INACTIVE = frozenset({
 BASIC = frozenset({
     'help','help_all','version','genomes','genome_labels','pafs','outdir','prefix',
     'config','write_config_template','preset','threads','min_chr_len','seed','order',
-    'asa_method','auto_tune_paf','block','block_limit','max_blocks','sv_caller','feature_bed','centromeres',
+    'asa_method','guided_local_recovery','auto_tune_paf','min_block','max_partners_per_chr','clean_weak_pairs','block','block_limit','max_blocks','sv_caller','feature_bed','centromeres',
     'explain_config','print_effective_config',
     'sv_caller_file','sv_caller_file_format',
     'sv_query_hap2','pav_dir',
@@ -97,13 +97,17 @@ def explicit_destinations(parser,argv):
 def activation(dest,args):
     if dest in INACTIVE:return dict(active=False,status='deprecated_noop',reason='Accepted for old commands; has no effect in this version')
     if dest in MANUAL_FILTERS:
-        if dest == 'min_block' and args.auto_tune_paf and getattr(args, 'asa_method', SYNTENY_GUIDED) in RETENTION_METHODS:
+        if dest == 'min_block' and args.auto_tune_paf:
             explicit = bool(getattr(args, 'asa_min_block_explicit', False))
             return dict(active=explicit, status='explicit_admission_floor' if explicit else 'default_diagnostic_only',
-                        reason='An explicitly supplied min_block excludes shorter rows before constrained optimization; the default is diagnostic only')
-        return dict(active=not args.auto_tune_paf,status='manual_filter' if not args.auto_tune_paf else 'diagnostic_only',reason='ASA derives its initial thresholds from the dominant skeleton; these values only produce an initial diagnostic under auto mode')
+                        reason='Explicit min_block excludes shorter alignments before every ASA method. The optimizer can choose a higher threshold. The manual default is diagnostic only.')
+        return dict(active=not args.auto_tune_paf,status='manual_filter' if not args.auto_tune_paf else 'diagnostic_only',reason='Manual cutoff. Automatic filtering does not enforce this value.' if args.auto_tune_paf else 'Manual filter cutoff.')
     if dest in {'auto_min_chr_len_floor','auto_min_chr_len_ratio'}:
         return dict(active=args.min_chr_len==0,status='conditional',reason='Only used when min_chr_len=0')
+    if dest == 'guided_local_recovery':
+        active = args.auto_tune_paf and args.asa_method == SYNTENY_GUIDED and args.guided_local_recovery != "off"
+        return dict(active=active, status='experimental_asa' if active else 'inactive_asa',
+                    reason='Optional residual exact-path recovery after guided filtering, before cleanup and drawing')
     if dest in {'asa_method','asa_retention','asa_pair_support'}:
         active = args.auto_tune_paf and (
             dest == 'asa_method' or args.asa_method in (*RETENTION_METHODS, 'score')
@@ -120,7 +124,7 @@ def activation(dest,args):
         active = (args.auto_tune_paf and args.asa_method not in RETENTION_METHODS
                   or not args.auto_tune_paf and args.clean_weak_pairs and dest == 'max_partners_per_chr')
         return dict(active=active, status='conditional',
-                    reason='Count-based partner cap. Constrained methods use it only for initial diagnostics.')
+                    reason='Zero disables count-based partner ranking. Constrained methods use this only for initial diagnostics.')
     if dest == 'cap_to_target_blocks':
         return dict(active=args.auto_tune_paf, status='conditional', reason='Drawing targets apply in automatic mode')
     if dest in {'sv_caller', 'sv_caller_file', 'sv_caller_file_format'}:
@@ -128,7 +132,7 @@ def activation(dest,args):
                     status='external_caller', reason='External software execution or result import only')
     if dest in {'block', 'block_limit'}:
         return dict(active=dest=='block' or args.block, status='drawing_cap',
-                    reason='--block activates a hard limit per adjacent pair. Guided ASA also uses an early stop.')
+                    reason='--block activates a hard limit per adjacent pair. Applied after ASA and preset selection.')
     if dest == 'max_blocks':
         return dict(active=args.max_blocks>0, status='drawing_cap', reason='Final plot-wide cap. Zero disables it.')
     if dest in {'target_blocks','target_blocks_per_pair'}:
@@ -167,6 +171,8 @@ def activation(dest,args):
 
 def describe(parser,args,base_defaults,config_parameters,argv,optimizer_meta):
     explicit=explicit_destinations(parser,argv)
+    if getattr(args, "positional_genomes", None):
+        explicit.add("positional_genomes")
     parameters={}
     for dest,value in vars(args).items():
         if dest=='color_config':continue
@@ -176,6 +182,11 @@ def describe(parser,args,base_defaults,config_parameters,argv,optimizer_meta):
             source=optimizer_meta[key]['source']
         default={'optimizer_rounds':200,'optimizer_start_temp':5.0,'optimizer_cooling':.97}.get(dest,base_defaults.get(dest))
         parameters[dest]=dict(value=value,requested=value,effective=value,default=default,source=source,**activation(dest,args))
+        if args.auto_tune_paf and dest in MANUAL_FILTERS:
+            parameters[dest]['effective'] = None
+            if dest == 'min_block':
+                floor = value if args.asa_min_block_explicit else None
+                parameters[dest].update(admission_floor=floor, effective=floor)
     return dict(schema='autokys.effective_config.v1',phase='declared_before_input',phases=[dict(name='declared_before_input')],parameters=parameters,
                 optimizer=optimizer_meta,
                 data_derived_pending=['selected chromosome cutoff/fallback','dominant skeleton and per-pair ASA thresholds','mapping preset selection','automatic margins/height','HTML input chromosome order and display-only flips'],
@@ -199,7 +210,13 @@ def record_resolution(report,phase,**values):
         for name in MANUAL_FILTERS|{'min_pair_blocks'}:
             if name in report['parameters']:
                 report['parameters'][name]['effective']={str(i):p.get(name) for i,p in pairs.items()}
-                report['parameters'][name]['effective_source']='per_pair_analysis_result'
+                row=report['parameters'][name]
+                row['effective_source']='per_pair_analysis_result'
+                if name=='min_block' and 'admission_floor' in row:
+                    row['adaptive_threshold']=row['effective']
+                    row['effective']={i:max(row['admission_floor'] or 0, n or 0)
+                                      for i,n in row['adaptive_threshold'].items()}
+                    row['threshold_scope']='Ordinary filtering. Local protection can override adaptive thresholds, never the admission floor.'
     for name in {'height','margin_left'}&values.keys():
         if name in report['parameters']:
             report['parameters'][name]['effective']=values[name]
@@ -213,11 +230,14 @@ def explanation(report):
            'Data-derived thresholds are reported after an actual analysis, not guessed here.','']
     for key,row in report['parameters'].items():
         lines.append(f"{key} = {json.dumps(row['value'])} [{row['source']}; {row['status']}; active={row['active']}]")
+        if key in MANUAL_FILTERS or key == 'block_limit':
+            lines.append('  ' + row['reason'])
     lines+=['','Optimizer schedule: '+json.dumps(report['optimizer'],sort_keys=True),
             'Independent controls: '+ '; '.join(report['non_dependencies'])]
     return '\n'.join(lines)+'\n'
 
 
-def write_json(path,report):
+def write_json(path,report, *, exclusive=False):
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
-    path.write_text(json.dumps(report,indent=2,default=str)+'\n',encoding='utf-8')
+    with path.open("x" if exclusive else "w", encoding="utf-8") as out:
+        out.write(json.dumps(report,indent=2,default=str)+'\n')

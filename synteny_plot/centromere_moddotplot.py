@@ -14,7 +14,7 @@ import math
 from pathlib import Path
 import re
 
-from .centromere_similarity import LIMITS, _integer, _json, _load_manifest, _sha
+from .centromere_similarity import LIMITS, _integer, _load_manifest, _sha
 
 
 HEADER = ["#query_name", "query_start", "query_end", "reference_name",
@@ -236,11 +236,13 @@ def main(argv=None):
     parser.add_argument("--identity-floor", type=float, required=True,
                         help="Reporting percent used by ModDotPlot static (86 is its default)")
     args = parser.parse_args(argv)
-    if args.output.exists():
+    if args.output.exists() or args.output.is_symlink():
         parser.error("Output JSON already exists")
     try:
         matrices = import_matrices(args.manifest, args.bedpe_directory, args.window, args.identity_floor)
-        _json(args.output, matrices)
+        with args.output.open("x", encoding="utf-8") as out:
+            json.dump(matrices, out, indent=2, ensure_ascii=True, allow_nan=False)
+            out.write("\n")
     except (ValueError, OSError) as exc:
         parser.exit(1, f"ModDotPlot import failed: {exc}\n")
     print(f"Imported {len(matrices)} ModDotPlot matrices.")

@@ -372,7 +372,8 @@ def write_preset_selection_report(preset_results, selected_preset, path):
         "min_pair_aln", "min_pair_blocks", "max_partners_per_chr", "partner_cap_mode", "selected",
         "seed", "nonempty", "mean_union_fill_common_inventory", "matched_chr_fraction_common_inventory",
         "asa_method", "score_kind", "selected_candidate", "minimum_retention", "constraint_feasible",
-        "fallback_to_input", "block_target_reached",
+        "fallback_to_input", "block_target_reached", "admission_status", "admitted_blocks",
+        "admission_min_block", "retention_defined",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -380,11 +381,16 @@ def write_preset_selection_report(preset_results, selected_preset, path):
             bp = x.get("best_params", {}) or {}
             target = int(x.get("target_blocks", 0) or 0)
             selected_flag = int(bool(x.get("selected", False)))
+            admission = bp.get("admission", {})
             row = {
                 "adjacent_pair": x.get("adjacent_pair", ""),
                 "pair_label": x.get("pair_label", ""),
                 "preset": x.get("preset", ""),
                 "raw_blocks": len(x.get("raw_blocks", [])),
+                "admission_status": admission.get("status", ""),
+                "admitted_blocks": admission.get("admitted_blocks", ""),
+                "admission_min_block": admission.get("min_block") if admission.get("min_block") is not None else "",
+                "retention_defined": admission.get("retention_defined", ""),
                 "blocks_before_partner_prune": len(x.get("before_prune_blocks", [])),
                 "dropped_partner_blocks": len(x.get("dropped_partner_blocks", [])),
                 "tuned_blocks": len(x.get("blocks", [])),

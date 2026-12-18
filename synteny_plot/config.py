@@ -78,10 +78,7 @@ CONFIG_TEMPLATE = {
         "wide_ribbon_threshold": 300,
         "centromeres": None,
         "min_chr_len": 3000000,
-        # An explicit min_block would impose a floor in constrained ASA.
-        "min_mapq": 60,
-        "min_identity": 0.90,
-        "min_pair_aln": 10000000,
+        # Omit manual diagnostics and the optional explicit ASA admission floor.
         "seed": 0,
         "max_partners_per_chr": 4,
         "partner_cap_mode": "both",
@@ -218,8 +215,6 @@ def load_user_config(path, *, parser=None):
 
 def write_config_template(path):
     cfg_path = Path(path).expanduser().resolve()
-    cfg_path.write_text(
-        json.dumps(CONFIG_TEMPLATE, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    with cfg_path.open("x", encoding="utf-8") as out:
+        out.write(json.dumps(CONFIG_TEMPLATE, ensure_ascii=False, indent=2) + "\n")
     return cfg_path

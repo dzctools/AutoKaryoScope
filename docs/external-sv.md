@@ -22,6 +22,23 @@ Each row must name an adjacent pair in assembly order. For precomputed tabular c
 
 Import formats include `syri-out`, `svim-asm-vcf`, `vcf`, `assemblytics-bed`, `mumandco-vcf`, `nucdiff-gff`, `svmu-tsv`, `smartie-sv-bed`, and named VCF profiles listed in `--help`. Profiles for Sniffles, cuteSV, pbsv, Manta, Delly and SVIM accept already created files. Standard VCF uses 1-based POS and caller-specific conventions. AutoKyS normalizes intervals and preserves filter and source information. Check upstream filters, genotypes and nested SyRI annotations before counting independent variants. Supplying a reference-only call does not infer a query interval.
 
+## VCF coordinates and filters
+
+In rc19 the general VCF reader rejects duplicate INFO keys, empty or contradictory FILTER states and assignments such as `IMPRECISE=0`. Use a bare `IMPRECISE` flag when warranted. A precise symbolic insertion in VCF 4.4 or newer does not extend the reference anchor by the inserted length. Check [the VCF specification](https://samtools.github.io/hts-specs/VCFv4.5.pdf) and your original caller before editing an input. Dedicated native parsers retain their caller-specific conventions.
+
+Try `AutoKaryoScope examples/A.fai examples/B.fai --pafs examples/AB.paf --sv-caller-file examples/calls.vcf -o calls`. The [example VCF](../examples/calls.vcf) contains this synthetic deletion.
+
+```tsv
+chrA	3000001	id1	N	<DEL>	.	PASS	SVTYPE=DEL;END=4000001;SVLEN=-1000000
+```
+
+The padding base is at POS. The deleted interval is `[3000001,4000001)` in 0-based coordinates. A precise deletion with END 4000000 instead would span only 999999 bp. Since rc17 this discrepancy raises an error with the file and line. Check the original caller and reference before correcting a copy. Avoid blanket one-base shifts. Use the dedicated SyRI, MUM&Co or SVIM-asm parser for those tools' conventions.
+
+- In [VCF 4.4 and later](https://github.com/samtools/hts-specs/blob/master/VCFv4.4.tex#L629-L668), END is shared by the record. The importer uses the corresponding ALT's SVLEN for each symbolic DEL, INV, DUP or CNV span. INS uses a breakpoint at POS. Ambiguous spans without allele-specific lengths are rejected. Older [VCF 4.2](https://github.com/samtools/hts-specs/blob/master/VCFv4.2.tex#L237-L260) files may express net length change, including zero for an inversion. Files without a version use legacy conventions.
+- The generic parser checks precise deletion spans and explicit insertion/deletion lengths. If an IMPRECISE deletion reports conflicting END and SVLEN estimates, the event keeps its reported interval and evidence, emits a warning and has unknown size. A positive size threshold excludes unknown sizes. Confidence intervals remain in the INFO evidence.
+- A single breakend such as `.A` or `A.` needs no SVTYPE. Its mate remains unknown. Unequal sequence replacements without SVTYPE are retained as DELINS when both trimmed sequences remain nonempty. Their size is the absolute net length change. Untyped SNVs and equal-length substitutions are skipped.
+- VCF FILTER values PASS and `.` are visible by default. The latter means filters have not been applied. All failed codes, including CANDIDATE and TYPE_SUPPORTED, require **Include filtered calls**. For a PASS-only analysis filter the original VCF or use `status=PASS` in the exported records. Plain event TSVs retain their separate status conventions.
+
 ## Run an external program
 
 ```sh
@@ -33,7 +50,7 @@ Use actual assembly FASTAs even when providing PAF. The table lists executable c
 
 | Value of `--sv-caller` | Tools and inputs |
 | --- | --- |
-| `syri` | syri and the original adjacent-pair PAF with a valid =/X CIGAR. Generate using minimap2 -c --eqx. The reference must be the target. Ambiguous roles based on IDs and lengths are rejected. |
+| `syri` | syri and the original adjacent-pair PAF with a valid =/X CIGAR. Generate using minimap2 -c --eqx. The reference must be the target. Ambiguous roles based on IDs and lengths are rejected. The integrated SyRI command uses `--nosnp` and skips intra-alignment variants. Inspect the recorded command and original caller output before interpreting an empty result. |
 | `svim-asm` | svim-asm, minimap2 and samtools. Runs a fresh haploid alignment. |
 | `paftools` | paftools.js, k8, minimap2 and sort. |
 | `assemblytics` | assemblytics and nucmer. |

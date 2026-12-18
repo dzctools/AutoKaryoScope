@@ -1,6 +1,6 @@
-# AutoKaryoScope (AutoKyS) 1.3.0rc16
+# AutoKaryoScope (AutoKyS) 1.3.0rc19
 
-Local release candidate for interactive comparison of chromosome assemblies. AutoKyS filters adjacent-genome alignments with ASA, displays synteny and local regions, and optionally overlays centromeres and **external** structural variant (SV) calls. A reverse PAF alignment describes orientation. It does not generate an SV record.
+Unpublished local candidate for interactive comparison of chromosome assemblies. AutoKyS filters adjacent-genome alignments with ASA, displays synteny and local regions, and optionally overlays centromeres and **external** structural variant (SV) calls. The default is `synteny-guided`. [Experimental local recovery](docs/usage.md#experimental-local-recovery) is off by default. Use `--guided-local-recovery backbone` to inspect candidates supported by the backbone or `--guided-local-recovery combined` for broader recovery. Both can admit false matches. A reverse alignment records orientation only.
 
 ## Install and try
 
@@ -26,8 +26,9 @@ AutoKaryoScope ref.fa query.fa --sv-caller paftools --threads 8 -o called
 For newly executed SV calls, install the selected external software first. The former AutoKyS native screen, including `--detect-sv` and `--sv-mode`, has been removed. Use the original software version to reproduce historical native-screen results.
 
 - [Inputs, ASA modes, drawing limits and outputs](docs/usage.md)
-- [SV imports, caller dependencies and migration from rc15](docs/external-sv.md)
+- [VCF validation, external callers and migration](docs/external-sv.md)
 - [中文使用说明和版本差异](docs/使用说明.md)
+- [Changes in this candidate](docs/changes.md)
 - [License](LICENSE)
 
 Use `AutoKaryoScope --help-all` for the full option list. Run the regression suite from the source directory with `python -m unittest discover -s tests -v`. For reproducible analyses, report the version, ASA method, drawing limits, assembly versions and external caller versions.

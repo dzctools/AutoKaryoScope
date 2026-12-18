@@ -129,7 +129,7 @@ sys.exit({rc})
 
     def test_asa_geometry_uses_proxy_for_inconsistent_cigar(self):
         for cigar, matches, length, exact in [
-            ("3M", 3, 3, False), ("4I4D", 0, 8, False), ("4=", 4, 5, False),
+            ("3M", 3, 3, False), ("4I4D", 0, 8, False), ("4M", 3, 5, False),
             ("3=1X\tnn:i:1", 3, 3, True), ("4=", 4, 4, True),
         ]:
             with self.subTest(cigar=cigar, length=length):

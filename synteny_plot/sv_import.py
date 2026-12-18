@@ -127,12 +127,105 @@ def _native(path, fmt):
             query_geometry=qg, size_bp=size, native_coordinates_json=raw)
 
 
+def _sequence_allele(ref, alt, kind, pos, svlen):
+    """Return the changed reference interval, excluding shared VCF padding."""
+    if not re.fullmatch("[ACGTNacgtn]+", ref) or not re.fullmatch("[ACGTNacgtn]+", alt):
+        raise ValueError("unsupported explicit VCF allele")
+    a, b = ref.upper(), alt.upper()
+    base = kind.split(":")[0].upper()
+    delta = len(b) - len(a)
+    if base not in {"", "INS", "DEL", "DELINS"}:
+        # Caller-specific explicit inversions and duplications include the
+        # whole REF span. Their size need not be the net allele length change.
+        return kind, pos - 1, pos - 1 + len(a), abs(svlen) if svlen is not None else len(a)
+    if (base == "INS" and delta <= 0) or (base == "DEL" and delta >= 0):
+        raise ValueError("explicit allele length disagrees with SVTYPE")
+    if not kind and delta == 0:
+        return None  # Untyped SNVs and ordinary substitutions.
+    if svlen is not None and abs(svlen) != abs(delta):
+        raise ValueError(f"SVLEN={svlen} disagrees with explicit ALT minus REF length {delta}")
+    left = right = 0
+    limit = min(len(a), len(b))
+    while left < limit and a[left] == b[left]:
+        left += 1
+    while left + right < limit and a[-right-1] == b[-right-1]:
+        right += 1
+    start = pos - 1 + left
+    stop = pos - 1 + len(a) - right
+    if not kind:
+        kind = "INS" if start == stop else "DEL" if left + right == len(b) else "DELINS"
+    return kind, start, stop, abs(delta)
+
+
+def _symbolic_span(base, pos, end, length, *, modern, shared, imprecise, native, context):
+    """VCF 4.4+ specifies span per ALT. Older INV/DUP can report net length change."""
+    if base == "INS":
+        return pos, length
+    per_allele = base == "DEL" or (modern and base in {"INV", "DUP", "CNV"})
+    if shared:
+        if not length:
+            raise ValueError("multi-allelic symbolic span needs its own SVLEN; shared END is ambiguous")
+        return pos + length, length
+    if end is None:
+        if not length:
+            raise ValueError("symbolic SV requires END > POS or a nonzero SVLEN")
+        return pos + length, length
+    if end <= pos:
+        raise ValueError(f"symbolic {base} requires END={end} > POS={pos}")
+    if per_allele and length is not None and end - pos != length:
+        message = f"{base} POS={pos}, END={end} imply {end - pos} bp but |SVLEN|={length}"
+        if not imprecise:
+            raise ValueError(message)
+        native["size_warning"] = message
+        print(f"[warning] {context}: IMPRECISE {message}; size unknown", file=sys.stderr)
+        return end, None
+    if base == "INV" and not modern and length == 0:
+        length = None  # Legacy SVLEN=0 can mean no net length change.
+    return end, end - pos if length is None else length
+
+
+def _vcf_visible(fmt, status, evidence):
+    # Runtime adapters round-trip their original VCF provenance through calls.tsv.
+    if fmt.endswith("vcf") or (fmt == "tsv" and evidence.get("coordinate_system") in {
+            "VCF", "SVIM-asm VCF", "MUM&Co reported 1-based regions; INS left anchor boundary"}):
+        return status in {"PASS", "."}  # '.' is unassessed, never relabel it PASS.
+    return status in MISSING or status in {"PASS", "CANDIDATE", "TYPE_SUPPORTED"}
+
+
+def _vcf_fields(filt, info):
+    """Reject contradictory filter states and ambiguous INFO keys before using coordinates."""
+    codes = filt.split(";")
+    if (any(not x or x == "0" or any(c.isspace() for c in x) for x in codes)
+            or len(codes) != len(set(codes))
+            or len(codes) > 1 and {"PASS", "."}.intersection(codes)):
+        raise ValueError("invalid VCF FILTER: expected PASS, . or unique failed filter codes")
+    tags = {}
+    if info == ".":
+        return tags
+    for field in info.split(";"):
+        key, has_value, value = field.partition("=")
+        if not key or key == "." or any(c.isspace() for c in key):
+            raise ValueError("empty or malformed VCF INFO key")
+        if key in tags:
+            raise ValueError(f"duplicate VCF INFO key {key}")
+        if key == "IMPRECISE" and has_value:
+            raise ValueError("INFO/IMPRECISE must be a flag without a value")
+        if (has_value and not value) or (not has_value and key in {"END", "SVLEN", "SVTYPE"}):
+            raise ValueError(f"missing VCF INFO/{key} value")
+        tags[key] = value if has_value else True
+    return tags
+
+
 def _vcf(path, caller=None):
     """Decode VCF padding and ALT alleles; retain sample fields without interpreting GT."""
     header = None
+    modern = False
     with open_maybe_gzip(path, "rt") as handle:
         for lineno, text in enumerate(handle, 1):
             if text.startswith("##"):
+                version = re.match(r"##fileformat=VCFv(\d+)\.(\d+)", text)
+                if version:
+                    modern = tuple(map(int, version.groups())) >= (4, 4)
                 if caller is None and text.lower().startswith("##source="):
                     source = text.lower()
                     caller = next((c for c in VCF_CALLERS if c in source), None)
@@ -143,6 +236,9 @@ def _vcf(path, caller=None):
                 header = text.rstrip("\r\n").split("\t")
                 if header[:8] != ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]:
                     raise ValueError(f"{path}:{lineno}: invalid VCF header")
+                if len(header) > 8 and (header[8] != "FORMAT" or not all(header[9:])
+                                        or len(header[9:]) != len(set(header[9:]))):
+                    raise ValueError(f"{path}:{lineno}: invalid FORMAT or duplicate/empty VCF sample name")
                 continue
             if not text.strip():
                 continue
@@ -153,29 +249,41 @@ def _vcf(path, caller=None):
                 if len(row) != len(header):
                     raise ValueError("VCF field count disagrees with header")
                 chrom, position, ident, ref, alternatives, quality, filt, info = row[:8]
+                if not re.fullmatch("[0-9]+", position):
+                    raise ValueError("VCF POS must be an integer")
                 pos = int(position)
                 if pos < 1:
                     raise ValueError("VCF POS must be positive")
-                tags = dict(x.split("=", 1) if "=" in x else (x, True)
-                            for x in info.split(";") if x != ".")
+                tags = _vcf_fields(filt, info)
                 alts = alternatives.split(",")
+                shared_end = len(alts) > 1 and "," not in str(tags.get("END", "."))
+                # Only validate the record-wide END if all alleles have known,
+                # standard spans. A gVCF <*> block can extend beyond every ALT.
+                record_ends = []
                 for ai, alt in enumerate(alts):
-                    if alt in {".", "*", "<NON_REF>"}:
+                    if alt in {".", "*", "<NON_REF>", "<*>"}:
                         continue
                     def value(key):
                         values = str(tags.get(key, ".")).split(",")
+                        if key == "SVLEN" and len(alts) > 1 and len(values) == 1 and values[0] != ".":
+                            raise ValueError("SVLEN must have one value per ALT allele")
                         if len(values) not in (1, len(alts)):
                             raise ValueError(f"{key} must have one value or one per ALT allele")
                         return values[ai] if len(values) > 1 else values[0]
                     def integer(key):
                         v = value(key)
-                        return None if v == "." else int(v)
+                        if v == ".":
+                            return None
+                        if not re.fullmatch("[+-]?[0-9]+", v):
+                            raise ValueError(f"VCF INFO/{key} must be an integer")
+                        return int(v)
                     if not alt or not ref or ref == ".":
                         raise ValueError("missing REF or ALT allele")
                     symbolic = alt.startswith("<") and alt.endswith(">")
                     kind = value("SVTYPE")
                     if kind == ".":
-                        kind = alt[1:-1] if symbolic else "BND" if "[" in alt or "]" in alt else ""
+                        bnd = "[" in alt or "]" in alt or alt.startswith(".") or alt.endswith(".")
+                        kind = alt[1:-1] if symbolic else "BND" if bnd else ""
                     base = kind.split(":")[0].upper()
                     symbol = alt[1:-1].split(":")[0].upper() if symbolic else None
                     if symbol in {"INS", "DEL", "DUP", "INV"} and base != symbol:
@@ -195,43 +303,35 @@ def _vcf(path, caller=None):
                         stop = start
                         size = None
                     elif symbolic:
-                        start = pos  # VCF symbolic alleles use the preceding padding base at POS.
-                        if base == "INS":
-                            stop = start
-                        else:
-                            stop = end if end is not None else start + abs(svlen) if svlen is not None else None
-                            if stop is None or stop <= start:
-                                raise ValueError("symbolic SV requires END > POS or a nonzero SVLEN")
-                            if size is None:
-                                size = stop - start
+                        if modern and base == "INS" and "IMPRECISE" not in tags:
+                            if size == 0:
+                                raise ValueError("symbolic INS needs a nonzero SVLEN or unknown size")
+                            if not shared_end and end is not None and end != pos + len(ref) - 1:
+                                raise ValueError("symbolic INS END disagrees with the reference anchor")
+                        stop, size = _symbolic_span(
+                            base, pos, end, size, modern=modern, shared=shared_end,
+                            imprecise="IMPRECISE" in tags, native=native,
+                            context=f"{path}:{lineno}: ALT {ai + 1}")
+                        start = pos
+                        if base in {"DEL", "INV", "DUP", "CNV", "INS"}:
+                            record_ends.append(stop if base != "INS" else pos + len(ref) - 1)
                     else:
-                        if not re.fullmatch("[ACGTNacgtn]+", ref) or not re.fullmatch("[ACGTNacgtn]+", alt):
-                            raise ValueError("unsupported explicit VCF allele")
-                        a, b = ref.upper(), alt.upper()
-                        # Bound trimming by the shorter allele and avoid repeated
-                        # copies of long sequence alleles. Preserve typed INV spans.
-                        left = right = 0
-                        if base in {"", "INS", "DEL"}:
-                            limit = min(len(a), len(b))
-                            while left < limit and a[left] == b[left]:
-                                left += 1
-                            while left + right < limit and a[-right-1] == b[-right-1]:
-                                right += 1
-                            a, b = a[left:len(a)-right], b[left:len(b)-right]
-                        start = pos - 1 + left
-                        if (base == "INS" and len(b) <= len(a)) or (base == "DEL" and len(a) <= len(b)):
-                            raise ValueError("explicit allele length disagrees with SVTYPE")
-                        if not kind and len(a) != len(b):
-                            kind = "INS" if not a else "DEL" if not b else ""
-                        if not kind:  # SNPs and ordinary substitutions have no SV class.
+                        decoded = _sequence_allele(ref, alt, kind, pos, svlen)
+                        record_ends.append(pos + len(ref) - 1)
+                        if decoded is None:
                             continue
-                        stop = start + len(a)
-                        if size is None:
-                            size = abs(len(b) - len(a)) if kind in {"INS", "DEL"} else len(a)
+                        kind, start, stop, size = decoded
+                        if base in {"", "INS", "DEL", "DELINS"}:
+                            native["size_basis"] = "absolute_allele_length_difference"
+                            if end is not None and not shared_end and end != record_ends[-1]:
+                                raise ValueError(f"END={end} disagrees with explicit REF end {record_ends[-1]}")
                     yield lineno, dict(caller=caller or "vcf", native_type=kind, id=ident,
                         filter=filt, ref_chr=chrom, ref_start=start, ref_end=stop,
                         query_chr=".", query_start=".", query_end=".",
                         size_bp=size if size is not None else ".", native_coordinates_json=json.dumps(native))
+                if (modern and shared_end and "IMPRECISE" not in tags and len(record_ends) == len(alts)
+                        and tags.get("END", ".") != "." and int(tags["END"]) != max(record_ends)):
+                    raise ValueError(f"shared END={tags['END']} disagrees with longest ALT end {max(record_ends)}")
             except (ValueError, KeyError, IndexError) as exc:
                 raise ValueError(f"{path}:{lineno}: {exc}") from exc
     if header is None:
@@ -335,15 +435,19 @@ def load_files(paths, labels, records, fmt="auto"):
                     raise ValueError("caller, native_type and id columns are required")
                 size = row.get("size_bp")
                 size = None if size in MISSING else int(size)
-                basis = "reported" if size is not None else "unknown"
-                size_side = sides["qry"] if kind == "INS" else sides["ref"]
-                if size is None and kind in {"INV", "INV_LIKE", "DEL", "DUP", "INS"} and size_side and size_side["geometry"] == "interval":
-                    size = size_side["end"] - size_side["start"]
-                    basis = "query_span" if kind == "INS" else "reference_span"
                 native = row.get("native_coordinates_json")
                 evidence = json.loads(native) if native not in MISSING else {}
                 if not isinstance(evidence, dict):
                     raise ValueError("native_coordinates_json must be a JSON object")
+                basis = "reported" if size is not None else "unknown"
+                if evidence.get("size_basis") == "absolute_allele_length_difference":
+                    basis = evidence["size_basis"]
+                size_side = sides["qry"] if kind == "INS" else sides["ref"]
+                if (size is None and not evidence.get("size_warning") and
+                        kind in {"INV", "INV_LIKE", "DEL", "DUP", "INS"} and
+                        size_side and size_side["geometry"] == "interval"):
+                    size = size_side["end"] - size_side["start"]
+                    basis = "query_span" if kind == "INS" else "reference_span"
                 _validate_remote(evidence, comp, lengths)
                 event = dict(id=f"import{source_index}:line{line}:allele{evidence.get('allele_index',1)}",
                     case=f"pair{pair}", pair=pair, reference=comp[0], query=comp[1],
@@ -352,7 +456,7 @@ def load_files(paths, labels, records, fmt="auto"):
                     status=row.get("filter") or "reported", ref=sides["ref"], qry=sides["qry"],
                     sizeBp=size, sizeBasis=basis,
                     source=dict(file=str(path), line=line), evidence=evidence,
-                    imported=True, defaultVisible=row.get("filter") in MISSING or row.get("filter") in {"PASS", "CANDIDATE", "TYPE_SUPPORTED"})
+                    imported=True, defaultVisible=_vcf_visible(format_, row.get("filter"), evidence))
                 validate_bundle(dict(schemaVersion=1, events=[event]))
                 events.append(event)
                 source["count"] += 1
@@ -388,7 +492,7 @@ def _paired_indels(block, fields):
     from .asa import cigar_segments
     from .sv_ribbons import _cigar_indels
     cg = next((tag[5:] for tag in fields[12:] if tag.startswith("cg:Z:")), None)
-    if not cg or not ("I" in cg or "D" in cg):
+    if not cg or cg.startswith("cg:Z:") or not ("I" in cg or "D" in cg):
         return
     target = (fields[5], int(fields[6]), int(fields[7]), int(fields[8]))
     query = (fields[0], int(fields[1]), int(fields[2]), int(fields[3]))
@@ -398,7 +502,8 @@ def _paired_indels(block, fields):
         raise ValueError("PAF evidence no longer matches the selected alignment")
     reversed_roles = target != upper
     try:
-        cigar_segments(block, cigar=cg, reversed_roles=reversed_roles, paf_tags=fields[12:])
+        cigar_segments(block, cigar=cg, reversed_roles=reversed_roles, paf_tags=fields[12:],
+                       paf_nmatch=int(fields[9]))
     except ValueError:
         return  # Unsupported or inconsistent CIGAR cannot support a ribbon.
     if not reversed_roles:

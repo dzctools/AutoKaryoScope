@@ -68,6 +68,15 @@ def iter_paf_records(paf_file):
                 declared[key] = length
             if row["alnlen"] <= 0 or not 0 <= row["nmatch"] <= row["alnlen"]:
                 raise ValueError(f"{context}: require 0 <= nmatch <= alnlen and alnlen > 0")
+            qspan = row["qend"] - row["qstart"]
+            tspan = row["tend"] - row["tstart"]
+            # Every match consumes one base on both axes. Every remaining
+            # alignment column uses at least one base. Skipped or ambiguous
+            # positions can decrease the reported count, never increase it.
+            if row["nmatch"] > min(qspan, tspan):
+                raise ValueError(f"{context}: nmatch exceeds a query or target interval")
+            if row["alnlen"] > qspan + tspan - row["nmatch"]:
+                raise ValueError(f"{context}: alnlen exceeds available bases after accounting for matches")
             if not 0 <= row["mapq"] <= 255:
                 raise ValueError(f"{context}: MAPQ must be in 0..255")
             row["tags"] = parts[12:]
@@ -187,23 +196,30 @@ def parse_paf_for_pair(paf_file, upper_ids, lower_ids,
                 "lowerLen": row[l + "len"],
                 "strand": row["strand"],
                 "alnLen": row["alnlen"],
-                "identity": round(identity, 5),
+                "identity": identity,
                 "mapq": row["mapq"],
             }
-            record_hash = hashlib.sha256(json.dumps(block, sort_keys=True).encode()).hexdigest()[:16]
+            # Preserve the legacy source-line identifier. Only the ID digest
+            # and presentation use five decimals, never selection or ranking.
+            id_fields = dict(block, identity=round(identity, 5))
+            record_hash = hashlib.sha256(json.dumps(id_fields, sort_keys=True).encode()).hexdigest()[:16]
             block["alignmentId"] = f"p{pair_index}:l{lineno}:{record_hash}"
             block["pafLine"] = lineno
             if retain_asa_geometry:
                 cg = next((tag[5:] for tag in row["tags"] if tag.startswith("cg:Z:")), None)
-                if cg:
+                if cg is not None:
                     from .asa import cigar_segments
                     try:
+                        if not cg or cg.startswith("cg:Z:"):
+                            raise ValueError("Empty or repeated PAF CIGAR prefix")
                         block["_asa_segments"] = cigar_segments(
-                            block, cigar=cg, reversed_roles=not is_normal, paf_tags=row["tags"])
+                            block, cigar=cg, reversed_roles=not is_normal, paf_tags=row["tags"],
+                            paf_nmatch=row["nmatch"])
                         block["asaGeometry"] = "exact_direction_labelled"
                     except ValueError as exc:
                         block["asaGeometry"] = "endpoint_proxy_invalid_cigar"
                         block["asaGeometryReason"] = str(exc)
+                        block["invalidCigarDigest"] = hashlib.sha256(cg.encode()).hexdigest()
                 else:
                     block["asaGeometry"] = "endpoint_proxy_missing_cigar"
             # Keep placement type for evidence checks; do not embed long cg/cs tags.
