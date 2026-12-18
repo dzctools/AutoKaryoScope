@@ -17,10 +17,8 @@ from .external_sv import parse_svim, parse_syri
 
 
 ASSEMBLIES = ("CHM13", "HG002_MAT", "Chimp_hap1", "Chimp_hap2")
-CALLERS = ("autokys", "syri", "svim-asm")
+CALLERS = ("syri", "svim-asm")
 SYRI_ROOTS = {"INV", "TRANS", "INVTR", "DUP", "INVDP", "CTX", "INVTX"}
-AUTO_TYPES = {"INV", "INV_LIKE", "FRAG_INV", "INS", "DEL", "INS_DEL", "TRANS",
-              "PARTNER_SWITCH", "RECIPROCAL_TRANSLOCATION_LIKE"}
 MISSING = {None, "", ".", "-"}
 
 
@@ -81,58 +79,6 @@ def _event(case, caller, native_id, native_type, kind, status, ref, qry,
             "nativeType": native_type, "type": kind, "status": status,
             "ref": ref, "qry": qry, "sizeBp": size, "sizeBasis": basis,
             "source": source, "evidence": evidence}
-
-
-def _autokys(root, path, case):
-    events, assessments = [], []
-    required = ("sv_type", "event_id", "ref_chr", "ref_start", "ref_end",
-                "qry_chr", "qry_start", "qry_end", "size", "evidence")
-    for line, row in _table(path, required):
-        evidence = json.loads(row["evidence"] or "{}")
-        status = evidence.get("status", "CANDIDATE")
-        if row["sv_type"] == "FUSION":
-            assessments.append({"id": f"{case['case']}:autokys:legacy{line}",
-                                "case": case["case"], "pair": case["pair"],
-                                "reference": case["reference"], "query": case["query"],
-                                "caller": "autokys", "nativeType": "FUSION",
-                                "nativeId": row["event_id"], "status": "legacy-unvalidated",
-                                "check": "legacy_fusion", "reason": "deprecated_partner_change",
-                                "evidence": dict(evidence, warning="Legacy FUSION is not evidence of biological fusion",
-                                                 nativeRecord=row),
-                                "source": _source(root, path, line)})
-            continue
-        if row["sv_type"] not in AUTO_TYPES or status != "CANDIDATE":
-            continue
-        ref = _side(case["reference"], row["ref_chr"], row["ref_start"], row["ref_end"],
-                    geometry="breakpoint" if row["ref_start"] == row["ref_end"] else "interval")
-        qry = _side(case["query"], row["qry_chr"], row["qry_start"], row["qry_end"],
-                    geometry="breakpoint" if row["qry_start"] == row["qry_end"] else "interval")
-        size, basis = _span_size(ref, qry)
-        if row["size"] not in MISSING:
-            size, basis = abs(int(row["size"])), "summary.size"
-        evidence = dict(evidence, direction=row.get("direction"),
-                        confidence=row.get("confidence"), description=row.get("description"))
-        events.append(_event(case, "autokys", row["event_id"], row["sv_type"],
-                             row["sv_type"], status, ref, qry, size, basis,
-                             _source(root, path, line), evidence))
-    return events, assessments
-
-
-def _assessments(root, path, case):
-    assessments = []
-    for line, row in _table(path, ("status", "check", "reason", "details_json")):
-        # Anchor exclusions are quality checks, not independent SV assessments.
-        if row["check"] == "anchor" or row["status"] == "CANDIDATE":
-            continue
-        assessments.append({"id": f"{case['case']}:autokys:assessment{line}",
-                            "case": case["case"], "pair": case["pair"],
-                            "reference": case["reference"], "query": case["query"],
-                            "caller": "autokys", "status": row["status"],
-                            "check": row["check"], "reason": row["reason"],
-                            "nativeId": row.get("event_id") or None,
-                            "evidence": json.loads(row["details_json"] or "{}"),
-                            "source": _source(root, path, line)})
-    return assessments
 
 
 def _external_event(root, path, case, caller, record):
@@ -214,7 +160,7 @@ def build_bundle(data_root):
     byType, and source metadata. ``counts.byCaller`` and ``counts.byCase`` also
     use null for incomplete results; available event totals remain separately
     visible. The bundle does not test agreement, infer absence, or apply a size
-    threshold. AutoKyS candidates remain candidates, not validated variants.
+    threshold.
     """
     root = Path(data_root).expanduser().resolve()
     events, assessments, cases = [], [], []
@@ -246,7 +192,7 @@ def build_bundle(data_root):
                     manifest_error = str(exc)
             cases.append(case)
             for caller in CALLERS:
-                relative = {"autokys": "autokys/case.sv_summary.tsv", "syri": "syri/syri.out",
+                relative = {"syri": "syri/syri.out",
                             "svim-asm": "svim/variants.vcf"}[caller]
                 path = directory / relative
                 status, reason = _run_status(manifest, caller, path) if not manifest_error else ("failed", manifest_error)
@@ -256,24 +202,7 @@ def build_bundle(data_root):
                 caller_events, caller_assessments = [], []
                 if status == "ok":
                     try:
-                        if caller == "autokys":
-                            run_path = directory / "autokys/case.sv_run.json"
-                            run = _json(run_path) if run_path.is_file() else {}
-                            result.update(version=run.get("version"), scope=run.get("scope"),
-                                          thresholds=run.get("thresholds"),
-                                          decisionCounts=run.get("decision_record_counts"))
-                            if result["version"]:
-                                result["versionSource"] = {"file": run_path.relative_to(root).as_posix(), "field": "version"}
-                            if run.get("coordinate_system", "0-based half-open") != "0-based half-open":
-                                raise ValueError("Unsupported AutoKyS coordinate system")
-                            if any(p.get("status", "").startswith("not_assessable") for p in run.get("pair_status", [])):
-                                result.update(status="not_assessable", reason="no_input_anchors")
-                            else:
-                                caller_events, caller_assessments = _autokys(root, path, case)
-                                decisions = directory / "autokys/case.sv_decisions.tsv"
-                                if decisions.is_file():
-                                    caller_assessments.extend(_assessments(root, decisions, case))
-                        elif caller == "syri":
+                        if caller == "syri":
                             caller_events = _syri(root, path, case)
                             result.update(version=syri_version, versionSource=syri_version_source)
                         else:

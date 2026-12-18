@@ -1,6 +1,5 @@
 """Locate corresponding complex windows from paired, high-confidence PAF flank anchors."""
 import argparse
-import csv
 import json
 from collections import defaultdict
 from pathlib import Path

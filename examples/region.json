@@ -1,0 +1,8 @@
+{
+  "title": "Synthetic example",
+  "rows": [
+    {"id":"a","label":"Reference","species":"A","chrom":"chrA","start":0,"end":6200000},
+    {"id":"b","label":"Query","species":"B","chrom":"chrB","start":0,"end":6200000}
+  ],
+  "pairs": [{"upper":"a","lower":"b","space":"genome","paf":"AB.paf"}]
+}

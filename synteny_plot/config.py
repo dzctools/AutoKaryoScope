@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """User configuration loading for command defaults and HTML colors."""
 
+import argparse
 import json
+import math
 from copy import deepcopy
 from pathlib import Path
 
@@ -76,7 +78,7 @@ CONFIG_TEMPLATE = {
         "wide_ribbon_threshold": 300,
         "centromeres": None,
         "min_chr_len": 3000000,
-        "min_block": 50000,
+        # An explicit min_block would impose a floor in constrained ASA.
         "min_mapq": 60,
         "min_identity": 0.90,
         "min_pair_aln": 10000000,
@@ -101,22 +103,117 @@ def deep_merge(base, override):
     return result
 
 
-def load_user_config(path):
+def _object(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"Duplicate JSON config key: {key}")
+        result[key] = value
+    return result
+
+
+def _finite_number(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"Config requires finite numbers, got {text}")
+    return number
+
+
+def _check_retired(parameters):
+    retired = {"detect_sv", "no_detect_sv", "sv_mode", "min_inv_size",
+               "min_gap_size", "min_partner_coverage", "min_fusion_size"}
+    found = [key for key in parameters if key in retired or key.startswith(("typed_", "event_"))]
+    callers = parameters.get("sv_caller")
+    if any(name in ("autokys", "autokys-typed") for name in
+           (callers if isinstance(callers, list) else [callers])):
+        found.append("sv_caller")
+    if parameters.get("sv_caller_file_format") == "autokys-summary":
+        found.append("sv_caller_file_format")
+    if found:
+        raise ValueError("Native SV screening has been removed. Remove obsolete config settings: "
+                         + ", ".join(sorted(found))
+                         + '. Use "sv_caller": ["syri"] or "sv_caller_file": ["calls.vcf"] '
+                           'for external results, or omit SV parameters for synteny only.')
+
+
+def _validate_parameters(parameters, parser):
+    """argparse does not type-check or enforce choices on JSON defaults."""
+    actions = {a.dest: a for a in parser._actions if a.option_strings}
+    command_only = {"version", "help", "help_all", "config", "write_config_template",
+                    "explain_config", "print_effective_config"}
+    for key, value in parameters.items():
+        if key not in actions or key in command_only:
+            raise ValueError(f"Unknown or command-only config parameter: {key}. "
+                             "Use argparse destination names such as genomes, min_block or width.")
+        action = actions[key]
+        name = f"parameters.{key}"
+        if value is None and action.default is None:
+            continue
+        if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+            if type(value) is not bool:
+                raise ValueError(f"{name} requires a JSON boolean")
+            continue
+        multiple = isinstance(action, argparse._AppendAction) or action.nargs in ("+", "*")
+        if multiple and (not isinstance(value, list) or (action.nargs == "+" and not value)):
+            raise ValueError(f"{name} requires a JSON array")
+        normalized = []
+        for item in value if multiple else [value]:
+            if action.type is int:
+                if type(item) is not int:
+                    raise ValueError(f"{name} requires an integer")
+            elif action.type is float:
+                if type(item) not in (int, float):
+                    raise ValueError(f"{name} requires a number")
+                item = _finite_number(str(item))
+            else:
+                if not isinstance(item, str) or (not item.strip() and key not in {"title", "turn"}):
+                    raise ValueError(f"{name} requires a string value")
+                if action.type:
+                    item = action.type(item)
+            if action.choices is not None and item not in action.choices:
+                raise ValueError(f"{name}: invalid choice {item!r}. Choose from "
+                                 + ", ".join(map(str, action.choices)))
+            normalized.append(item)
+        parameters[key] = normalized if multiple else normalized[0]
+
+
+def load_user_config(path, *, parser=None):
     if not path:
         return {"parameters": {}, "colors": deepcopy(DEFAULT_COLORS), "advanced": {}}
 
     cfg_path = Path(path).expanduser().resolve()
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    data = json.loads(cfg_path.read_text(encoding="utf-8"), object_pairs_hook=_object,
+                      parse_constant=_finite_number, parse_float=_finite_number)
     if not isinstance(data, dict):
         raise ValueError(f"Config must be a JSON object: {cfg_path}")
-
-    parameters = data.get("parameters", data.get("params", data.get("defaults", {}))) or {}
-    colors = deep_merge(DEFAULT_COLORS, data.get("colors", {}) or {})
-    if not isinstance(parameters, dict):
-        raise ValueError("Config field 'parameters' must be a JSON object")
-    if not isinstance(colors, dict):
-        raise ValueError("Config field 'colors' must be a JSON object")
-    return {"parameters": parameters, "colors": colors, "advanced": data.get("advanced", {})}
+    aliases = {"parameters", "params", "defaults"}
+    unknown = data.keys() - aliases - {"colors", "advanced"}
+    if unknown:
+        raise ValueError("Unknown config field(s): " + ", ".join(sorted(unknown))
+                         + ". Put command defaults in parameters.")
+    present = aliases.intersection(data)
+    if len(present) > 1:
+        raise ValueError("Choose only one of parameters, params or defaults")
+    for key, value in data.items():
+        if not isinstance(value, dict):
+            raise ValueError(f"Config field {key!r} must be a JSON object")
+    parameters = data[next(iter(present))] if present else {}
+    _check_retired(parameters)
+    if parser is not None:
+        _validate_parameters(parameters, parser)
+    overrides = data.get("colors", {})
+    for key, value in overrides.items():
+        default = DEFAULT_COLORS.get(key)
+        if isinstance(default, list):
+            valid = isinstance(value, list) and value and all(isinstance(v, str) and v.strip() for v in value)
+        elif isinstance(default, dict):
+            valid = isinstance(value, dict) and all(isinstance(v, str) and v.strip() for v in value.values())
+        else:
+            valid = default is None or (isinstance(value, str) and value.strip())
+        if not valid:
+            raise ValueError(f"Invalid color setting colors.{key}. Check --write-config-template.")
+    return {"parameters": parameters, "colors": deep_merge(DEFAULT_COLORS, overrides),
+            "advanced": data.get("advanced", {})}
 
 
 def write_config_template(path):

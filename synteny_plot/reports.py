@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """TSV report writers."""
 
-import json
 from pathlib import Path
 
 from .filters import count_chr_pair_blocks, summarize_chr_pair_dominance
@@ -13,7 +12,7 @@ def write_blocks_tsv(blocks, path):
             "pair\tupper_genome\tlower_genome\t"
             "upper_chr\tupper_start\tupper_end\tupper_len\t"
             "lower_chr\tlower_start\tlower_end\tlower_len\t"
-            "strand\taln_len\tidentity\tmapq\tsv_type\tsv_confidence\tsv_description\tsv_event_ids\tdisplay_status\tassessment_status\tassessment_reasons_json\n"
+            "strand\taln_len\tidentity\tmapq\tpaf_type\tpaf_line\talignment_id\n"
         )
         for b in blocks:
             out.write(
@@ -21,10 +20,7 @@ def write_blocks_tsv(blocks, path):
                 f"{b['upper']}\t{b['upperStart']}\t{b['upperEnd']}\t{b['upperLen']}\t"
                 f"{b['lower']}\t{b['lowerStart']}\t{b['lowerEnd']}\t{b['lowerLen']}\t"
                 f"{b['strand']}\t{b['alnLen']}\t{b['identity']:.5f}\t{b['mapq']}\t"
-                f"{b.get('svType', 'UNCLASSIFIED')}\t{b.get('svConfidence', '')}\t"
-                f"{str(b.get('svDescription', '')).replace(chr(9), ' ')}\t"
-                f"{','.join(b.get('svEventIds') or [])}\t{b.get('displayStatus','normal')}\t{b.get('assessmentStatus','NOT_CALLED')}\t"
-                f"{json.dumps(b.get('assessmentReasons',[]),separators=(',',':'))}\n"
+                f"{b.get('pafType', '')}\t{b.get('pafLine', '')}\t{b.get('alignmentId', '')}\n"
             )
 
 
@@ -184,57 +180,17 @@ def write_dominant_chr_pair_init_tsv(rows, path):
             out.write("\t".join(row) + "\n")
 
 
-def write_auto_tune_report(history, path):
-    fields = [
-        "adjacent_pair", "preset", "round", "changed_param", "min_block", "min_identity", "min_mapq",
-        "min_pair_aln", "min_pair_blocks", "max_bottom_per_top",
-        "blocks", "score", "coverage"
-    ]
-    with Path(path).open("w") as out:
-        out.write("\t".join(fields) + "\n")
-        for x in history:
-            out.write("\t".join(str(x.get(f, "")) for f in fields) + "\n")
-
-
-def write_preset_selection_report(preset_results, selected_preset, path):
-    fields = [
-        "adjacent_pair", "pair_label", "preset", "raw_blocks", "tuned_blocks", "target_blocks", "reached_target",
-        "score", "coverage", "min_block", "min_identity", "min_mapq",
-        "min_pair_aln", "min_pair_blocks", "max_bottom_per_top", "selected"
-    ]
-    with Path(path).open("w") as out:
-        out.write("\t".join(fields) + "\n")
-        for x in preset_results:
-            bp = x.get("best_params", {}) or {}
-            target = int(x.get("target_blocks", 0) or 0)
-            selected_flag = int(bool(x.get("selected", False)) or x.get("preset", "") == selected_preset)
-            row = {
-                "adjacent_pair": x.get("adjacent_pair", ""),
-                "pair_label": x.get("pair_label", ""),
-                "preset": x.get("preset", ""),
-                "raw_blocks": len(x.get("raw_blocks", [])),
-                "tuned_blocks": len(x.get("blocks", [])),
-                "target_blocks": target,
-                "reached_target": int(len(x.get("blocks", [])) >= target if target > 0 else 0),
-                "score": f"{float(x.get('score', 0.0)):.6f}",
-                "coverage": f"{float(x.get('coverage', 0.0)):.6f}",
-                "min_block": bp.get("min_block", ""),
-                "min_identity": bp.get("min_identity", ""),
-                "min_mapq": bp.get("min_mapq", ""),
-                "min_pair_aln": bp.get("min_pair_aln", ""),
-                "min_pair_blocks": bp.get("min_pair_blocks", ""),
-                "max_bottom_per_top": bp.get("max_bottom_per_top", ""),
-                "selected": selected_flag,
-            }
-            out.write("\t".join(str(row.get(f, "")) for f in fields) + "\n")
-
-
 def write_partner_pruning_report(rows, path):
     fields = [
         "adjacent_pair", "preset", "pair_label", "pair", "upperGenome", "lowerGenome",
         "upper", "lower", "block_count", "aln_sum",
         "upper_block_rank", "lower_block_rank",
         "max_partners_per_chr", "partner_cap_mode", "status", "reason",
+        "asa_pair_support", "support_ratio", "exclusive_projection", "coordinate_mode",
+        "exact_records", "approximate_records", "exact_union_bp", "exact_paired_bp",
+        "exact_redundant_bp", "approximate_union_bp", "approximate_total_bp",
+        "approximate_redundant_bp", "exact_unstranded_union_bp", "exact_unstranded_redundant_bp",
+        "cross_direction_intersections_bp", "exact_definition", "cross_stratum_overlap",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -242,7 +198,7 @@ def write_partner_pruning_report(rows, path):
             row = []
             for f in fields:
                 v = x.get(f, "")
-                if isinstance(v, float):
+                if isinstance(v, float) and f not in {"support_ratio", "asa_pair_support"}:
                     v = f"{v:.6f}"
                 row.append(str(v))
             out.write("\t".join(row) + "\n")
@@ -280,7 +236,7 @@ def write_chr_block_counts_tsv(rows, path):
         for x in rows:
             out.write("\t".join(str(x.get(f, "")) for f in fields) + "\n")
 
-# Override older writer with an expanded schema for deterministic auto logic.
+
 def write_auto_tune_report(history, path):
     fields = [
         "adjacent_pair", "pair_label", "preset", "round", "stage", "changed_param",
@@ -307,14 +263,24 @@ def write_auto_tune_report(history, path):
         "current_score", "current_blocks", "current_scored_blocks", "current_nonempty", "current_target_reached",
         "historical_best_score", "historical_best_round", "historical_best_blocks", "historical_best_scored_blocks",
         "auto_noise_filter", "auto_noise_continuity_gap", "auto_noise_borderline_ratio", "auto_noise_never_filter_to_zero",
+        "asa_method", "proposal", "admitted_blocks", "canonical_blocks", "dropped_partner_blocks",
+        "asa_retention", "asa_pair_support", "minimum_retention", "feasible", "selected", "fallback_to_input",
+        "local_protection_status", "local_protected_count", "local_missing_count",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
         for x in history:
+            local = x.get("local_protection") or {}
+            x = dict(x, reached_target=x.get("reached_target", x.get("target_reached", "")),
+                     local_protection_status=local.get("status", ""),
+                     local_protected_count=local.get("protected_count", ""),
+                     local_missing_count=local.get("missing_count", ""))
             row = []
             for f in fields:
                 v = x.get(f, "")
-                if isinstance(v, float):
+                if v is None:
+                    v = ""
+                if isinstance(v, float) and f not in {"minimum_retention", "asa_retention", "asa_pair_support"}:
                     v = f"{v:.6f}"
                 row.append(str(v))
             out.write("\t".join(row) + "\n")
@@ -353,7 +319,7 @@ def write_optimizer_trace_pdf(history, path):
             rows = sorted(rows, key=lambda x: int(x.get("round", 0) or 0))
             x = [int(r.get("round", 0) or 0) for r in rows]
             blocks = [float(r.get("blocks", 0) or 0) for r in rows]
-            best_blocks = [float(r.get("best_blocks", 0) or 0) for r in rows]
+            best_blocks = [float(r["best_blocks"]) if r.get("best_blocks") is not None else float("nan") for r in rows]
             before_prune = [float(r.get("blocks_before_partner_prune", 0) or 0) for r in rows]
             accepted_x = [int(r.get("round", 0) or 0) for r in rows if int(r.get("accepted", 0) or 0) == 1]
             accepted_y = [float(r.get("blocks", 0) or 0) for r in rows if int(r.get("accepted", 0) or 0) == 1]
@@ -395,7 +361,6 @@ def write_optimizer_trace_pdf(history, path):
     return True
 
 
-# Override older writer with additional partner-cap and before-prune columns.
 def write_preset_selection_report(preset_results, selected_preset, path):
     fields = [
         "adjacent_pair", "pair_label", "preset", "raw_blocks", "blocks_before_partner_prune",
@@ -406,6 +371,8 @@ def write_preset_selection_report(preset_results, selected_preset, path):
         "score", "coverage", "min_block", "min_identity", "min_mapq",
         "min_pair_aln", "min_pair_blocks", "max_partners_per_chr", "partner_cap_mode", "selected",
         "seed", "nonempty", "mean_union_fill_common_inventory", "matched_chr_fraction_common_inventory",
+        "asa_method", "score_kind", "selected_candidate", "minimum_retention", "constraint_feasible",
+        "fallback_to_input", "block_target_reached",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -422,6 +389,9 @@ def write_preset_selection_report(preset_results, selected_preset, path):
                 "dropped_partner_blocks": len(x.get("dropped_partner_blocks", [])),
                 "tuned_blocks": len(x.get("blocks", [])),
                 "target_blocks": target,
+                **{key: bp.get(key, "") for key in ("asa_method", "score_kind", "selected_candidate",
+                                                    "minimum_retention", "constraint_feasible", "fallback_to_input")},
+                "block_target_reached": int(target > 0 and len(x.get("blocks", [])) >= target),
                 "seed": bp.get("seed", ""),
                 "nonempty": int(bool(x.get("blocks"))),
                 "mean_union_fill_common_inventory": x.get("preset_metrics", {}).get("mean_union_fill", ""),
@@ -449,20 +419,3 @@ def write_preset_selection_report(preset_results, selected_preset, path):
                 "selected": selected_flag,
             }
             out.write("\t".join(str(row.get(f, "")) for f in fields) + "\n")
-
-
-def write_sv_summary_tsv(sv_events, path):
-    fields = [
-        "sv_type", "pair", "ref_chr", "ref_pos", "qry_chr", "qry_pos",
-        "size", "confidence", "block_count", "description",
-        "event_id", "direction", "ref_start", "ref_end", "qry_start", "qry_end",
-        "evidence",
-    ]
-    with Path(path).open("w") as out:
-        out.write("\t".join(fields) + "\n")
-        for e in sv_events:
-            d = e.to_dict()
-            d["evidence"] = json.dumps(d.get("evidence", {}), sort_keys=True, separators=(",", ":"))
-            row = [str(d[f]).replace("\t", " ").replace("\n", " ") if d.get(f) is not None else ""
-                   for f in fields]
-            out.write("\t".join(row) + "\n")

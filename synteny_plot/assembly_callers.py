@@ -1,7 +1,6 @@
 """Assembly-only caller command adapters. External packages remain optional.
 
 Each adapter keeps its native output and executes argv lists, never shell text.
-See docs/assembly-sv-callers.md for upstream interfaces and interpretation limits.
 """
 
 import csv
@@ -68,8 +67,10 @@ def requests(callers, args, genomes):
     selected = set(callers) & set(ASSEMBLY_CALLERS)
     if not selected:
         return {}
-    if args.external_sv_min_size < 1 or args.external_sv_max_size < args.external_sv_min_size:
-        raise ValueError("External SV sizes must satisfy 1 <= min <= max.")
+    if args.external_sv_min_size < 1:
+        raise ValueError("External SV minimum must be positive.")
+    if selected & {"assemblytics", "gsalign"} and args.external_sv_max_size < args.external_sv_min_size:
+        raise ValueError("Assemblytics and GSAlign require minimum size <= maximum size.")
     if "dipcall" in selected:
         if len(args.sv_query_hap2) != len(genomes) - 1:
             raise ValueError("dipcall requires one --sv-query-hap2 FASTA per adjacent genome pair; haplotypes cannot be duplicated automatically.")
@@ -77,7 +78,7 @@ def requests(callers, args, genomes):
         for qry, hap2 in zip(genomes[1:], args.sv_query_hap2):
             if not is_fasta_input(hap2) or not Path(hap2).is_file():
                 raise ValueError(f"dipcall second haplotype is not a FASTA file: {hap2}")
-            if Path(qry).resolve() == Path(hap2).resolve():
+            if Path(qry).samefile(hap2):
                 raise ValueError("dipcall requires a distinct second haplotype assembly.")
     if "pav" in selected:
         if not args.pav_dir or not (Path(args.pav_dir).expanduser() / "Snakefile").is_file():
@@ -108,6 +109,8 @@ def _bed(path, caller):
         if not required <= set(reader.fieldnames or []):
             raise ValueError(f"{caller}: unsupported BED header in {path}")
         for i, row in enumerate(reader, 2):
+            if None in row or None in row.values():
+                raise ValueError(f"Malformed external table in {path}:{i}")
             native = dict(line=i, record=row, coordinate_system="native BED; reference coordinates 0-based")
             if caller == "assemblytics":
                 kind = row["type"].upper()
@@ -162,6 +165,8 @@ def _svmu(path):
         if not {"REF_CHROM", "REF_START", "REF_END", "SV_TYPE", "ID", "LEN"} <= set(reader.fieldnames or []):
             raise ValueError(f"Unsupported SVMU header: {path}")
         for i, row in enumerate(reader, 2):
+            if None in row or None in row.values():
+                raise ValueError(f"Malformed external table in {path}:{i}")
             # SVMU mixes gap flank coordinates, CNV spans and INV boundary markers.
             # Represent the native left boundary only. Do not turn its known INV
             # breakpoint-only output into an invented inversion interval.
@@ -175,16 +180,21 @@ def _svmu(path):
 def _mumandco(path):
     """MUM&Co uses a symbolic REF for INS; it is not standard VCF padding."""
     with open_maybe_gzip(path, "rt") as src:
-        header = False
+        header = None
         for i, line in enumerate(src, 1):
             if line.startswith("#CHROM\t"):
-                header = True
+                columns = line.rstrip("\r\n").split("\t")
+                if header or columns[:8] != ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]:
+                    raise ValueError(f"Malformed MUM&Co VCF header: {path}:{i}")
+                header = columns
             if line.startswith("#") or not line.strip():
                 continue
             f = line.rstrip().split("\t")
-            if not header or len(f) < 8:
+            if not header or len(f) != len(header):
                 raise ValueError(f"Malformed MUM&Co VCF: {path}:{i}")
             tags = dict(x.split("=", 1) for x in f[7].split(";") if "=" in x)
+            if not {"SVTYPE", "END", "SVLEN"} <= tags.keys():
+                raise ValueError(f"Incomplete MUM&Co SV record: {path}:{i}")
             kind, pos, end = tags["SVTYPE"], int(f[1]), int(tags["END"])
             start = pos if kind == "INS" else min(pos, end) - 1
             stop = start if kind == "INS" else max(pos, end)
@@ -192,6 +202,8 @@ def _mumandco(path):
                           note="Reported alignment regions; not refined breakpoints")
             yield _event(kind, f[2] if f[2] != "." else f"line{i}", f[0], start, stop,
                          abs(int(tags["SVLEN"])), native, filt=f[6])
+        if not header:
+            raise ValueError(f"Missing MUM&Co VCF header: {path}")
 
 
 def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run):
@@ -225,6 +237,8 @@ def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run):
     if caller == "paftools":
         preset = args.sv_alignment_preset or (preset if preset in {"asm5", "asm10", "asm20"} else "asm5")
         command([exes["minimap2"], "-x", preset, "--secondary=no", "--cs", "-c", "--eqx", "-t", n, ref, qry], stdout="align.paf")
+        if not (work / "align.paf").stat().st_size:
+            raise RuntimeError("No assembly alignments for paftools; variants not assessed")
         command([exes["sort"], "-k6,6", "-k8,8n", work / "align.paf"], stdout="sorted.paf")
         command([exes["k8"], exes["paftools"], "call", "-f", ref, work / "sorted.paf"], stdout="calls.vcf")
         output = work / "calls.vcf"
@@ -276,7 +290,7 @@ def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run):
         output, fmt = work / "calls.svs.bed", "bed"
     else:
         raise ValueError(f"Unknown assembly caller: {caller}")
-    if not output.is_file():
+    if not output.is_file() or not output.stat().st_size:
         raise RuntimeError(f"{caller} did not produce {output}; see {work / 'stderr.log'}")
     manifest["native_output"] = str(output)
     if fmt == "vcf":

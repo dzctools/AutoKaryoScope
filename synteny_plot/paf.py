@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
 """Minimap2 execution and PAF parsing."""
 
-import shutil
 import hashlib
 import json
-import subprocess
 import sys
 from collections.abc import Mapping
 from numbers import Integral
-from pathlib import Path
 
 from .filters import passes_mapq
+from .utils import open_maybe_gzip
+from .paf_cache import run_minimap2 as run_minimap2
 
 
 def _integer(value, context):
@@ -41,7 +40,7 @@ def iter_paf_records(paf_file):
               "tstart", "tend", "nmatch", "alnlen", "mapq")
     numeric = ("qlen", "qstart", "qend", "tlen", "tstart", "tend", "nmatch", "alnlen", "mapq")
     declared = {}
-    with Path(paf_file).open() as src:
+    with open_maybe_gzip(paf_file, "rt") as src:
         for lineno, line in enumerate(src, 1):
             if not line.strip():
                 continue
@@ -51,7 +50,9 @@ def iter_paf_records(paf_file):
                 raise ValueError(f"{context}: incomplete row; expected at least 12 columns")
             row = dict(zip(fields, parts))
             for field in numeric:
-                row[field] = _integer(row[field], f"{context} {field}")
+                if not row[field].isascii() or not row[field].isdecimal():
+                    raise ValueError(f"{context}: invalid unsigned integer in {field}: {row[field]!r}")
+                row[field] = int(row[field])
             if row["strand"] not in {"+", "-"}:
                 raise ValueError(f"{context}: invalid strand {row['strand']!r}")
             for axis in ("q", "t"):
@@ -70,6 +71,18 @@ def iter_paf_records(paf_file):
             if not 0 <= row["mapq"] <= 255:
                 raise ValueError(f"{context}: MAPQ must be in 0..255")
             row["tags"] = parts[12:]
+            seen = set()
+            for tag in row["tags"]:
+                key = tag[:3]
+                if key not in {"tp:", "cg:"}:
+                    continue
+                if key in seen:
+                    raise ValueError(f"{context}: duplicate {key[:2]} tag")
+                seen.add(key)
+                if key == "tp:" and tag not in {"tp:A:P", "tp:A:S", "tp:A:I", "tp:A:i"}:
+                    raise ValueError(f"{context}: invalid placement tag {tag!r}")
+                if key == "cg:" and not tag.startswith("cg:Z:"):
+                    raise ValueError(f"{context}: invalid cg tag type")
             yield lineno, row
 
 
@@ -82,40 +95,6 @@ def paf_role_matches(row, reference_lengths, query_lengths):
     return normal, reverse
 
 
-def run_minimap2(target_fa, query_fa, paf_out,
-                 minimap2="minimap2",
-                 threads=16,
-                 preset="asm5",
-                 force=False):
-    paf_out = Path(paf_out)
-
-    if paf_out.exists() and paf_out.stat().st_size > 0 and not force:
-        print(f"[reuse] PAF exists: {paf_out}", file=sys.stderr)
-        return
-
-    if shutil.which(minimap2) is None:
-        raise RuntimeError(
-            f"Cannot find minimap2: {minimap2}. "
-            "Load minimap2 into PATH or provide existing PAFs with --pafs."
-        )
-
-    cmd = [
-        minimap2,
-        "-x", preset,
-        "--secondary=no",
-        "--cs",
-        "-c",
-        "--eqx",
-        "-t", str(threads),
-        str(target_fa),
-        str(query_fa),
-    ]
-
-    print("[run]", " ".join(cmd), ">", paf_out, file=sys.stderr)
-    with paf_out.open("w") as out:
-        subprocess.run(cmd, stdout=out, stderr=sys.stderr, check=True)
-
-
 def parse_paf_for_pair(paf_file, upper_ids, lower_ids,
                        pair_index,
                        upper_label,
@@ -123,7 +102,7 @@ def parse_paf_for_pair(paf_file, upper_ids, lower_ids,
                        min_block=10000,
                        min_mapq=0,
                        min_identity=0.65,
-                       *, upper_lengths=None, lower_lengths=None, audit=None, retain_asa_geometry=False, retain_inv_cigar=False):
+                       *, upper_lengths=None, lower_lengths=None, audit=None, retain_asa_geometry=False):
     """
     PAF:
       normal orientation:
@@ -219,18 +198,14 @@ def parse_paf_for_pair(paf_file, upper_ids, lower_ids,
                 if cg:
                     from .asa import cigar_segments
                     try:
-                        block["_asa_segments"] = cigar_segments(block, cigar=cg, reversed_roles=not is_normal)
+                        block["_asa_segments"] = cigar_segments(
+                            block, cigar=cg, reversed_roles=not is_normal, paf_tags=row["tags"])
                         block["asaGeometry"] = "exact_direction_labelled"
                     except ValueError as exc:
                         block["asaGeometry"] = "endpoint_proxy_invalid_cigar"
                         block["asaGeometryReason"] = str(exc)
                 else:
                     block["asaGeometry"] = "endpoint_proxy_missing_cigar"
-            if retain_inv_cigar and "_asa_segments" not in block:
-                cg = next((tag[5:] for tag in row["tags"] if tag.startswith("cg:Z:")), None)
-                if cg:
-                    block["_asa_inv_cigar"] = cg
-                    block["_asa_inv_reversed_roles"] = not is_normal
             # Keep placement type for evidence checks; do not embed long cg/cs tags.
             for tag in row["tags"]:
                 if tag.startswith("tp:A:"):
@@ -238,7 +213,7 @@ def parse_paf_for_pair(paf_file, upper_ids, lower_ids,
                     break
             blocks.append(block)
             report["retained_records"] += 1
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, EOFError) as exc:
         report.update(status="rejected", error=str(exc))
         raise
     report["status"] = "empty" if report["input_records"] == 0 else "ok" if blocks else "no_selected_anchors"

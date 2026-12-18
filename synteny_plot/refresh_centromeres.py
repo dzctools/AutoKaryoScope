@@ -41,13 +41,12 @@ def render_cached_plot(data, centromeres=None, feature_tracks=None) -> str:
         margin_right=c["marginRight"], gap_ratio=c["gapRatio"], curvature=c["curvature"],
         link_opacity=c["linkOpacity"], min_line_width=c["minLineWidth"],
         max_line_width=c["maxLineWidth"], wide_ribbon_threshold=c.get("wideRibbonThreshold", 300),
-        inversion_links=c.get("inversionEvidenceLinks", ()),
-        colors=deep_merge(DEFAULT_COLORS, c.get("colors", {})), sv_events=data["SV_EVENTS"],
+        colors=deep_merge(DEFAULT_COLORS, c.get("colors", {})),
         dominant_chr_pair_keys=c.get("dominantChrPairKeys", []),
         centromeres=c.get("centromeres") if centromeres is None else centromeres,
         feature_tracks=c.get("featureTracks") if feature_tracks is None else feature_tracks,
         show_reverse_paf=c.get("showReversePaf", False),
-        show_sv_controls=c.get("showSvControls"), chromosome_order=c.get("chromosomeOrder","synteny"))
+        chromosome_order=c.get("chromosomeOrder","synteny"))
 
 
 def main(argv=None):
@@ -59,9 +58,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not (args.feature_bed or args.centromeres):
         parser.error("Supply --feature-bed or --centromeres")
-    if args.html.resolve() == args.output.resolve():
+    if args.output.exists() or args.html.resolve() == args.output.resolve():
         parser.error("Choose a new output path; the source HTML is not overwritten.")
+    from .sv_visualization import embedded_bundle
+    from .sv_import import attach_cached_imports
+    evidence = embedded_bundle(args.html.read_text(encoding="utf-8"))
     data = load_plot(args.html)
+    companions = []
     tracks = None
     if args.feature_bed:
         tracks = data["CONFIG"].get("featureTracks", []) + load_feature_tracks(args.feature_bed, data["GENOMES"])
@@ -76,8 +79,11 @@ def main(argv=None):
             previous = by_coord.get((r["row"],r["chr"],r["start"],r["end"]), {})
             if previous.get("sequenceProfile"):
                 r["sequenceProfile"] = previous["sequenceProfile"]
+        companions = [args.output.with_suffix(s) for s in (".regions.html", ".centromere.html")]
         write_companions(args.output, overlay, data["GENOMES"], data["BLOCKS"], data["INIT_TURNS"])
     args.output.write_text(render_cached_plot(data, overlay, tracks), encoding="utf-8")
+    if evidence is not None:
+        attach_cached_imports(args.output, evidence, companions)
     print(f"HTML: {args.output}")
 
 

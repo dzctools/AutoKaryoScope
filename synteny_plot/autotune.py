@@ -8,6 +8,8 @@ from collections import defaultdict
 
 from .filters import (
     apply_filter_params,
+    block_tiebreak,
+    drawing_rank,
     collect_matched_chr_ids,
     filter_non_dominant_noise_by_dominant_pairs,
     filter_blocks_by_pair_aln,
@@ -192,7 +194,8 @@ def _dominant_alignment_initial_state(raw_blocks):
     dominant_keys = set()
     best_upper = {}
     best_lower = {}
-    for key, stat in pair_stats.items():
+    # Resolve equal-support partners by name, never by the first PAF row.
+    for key, stat in sorted(pair_stats.items()):
         pair, upper, lower = key
         upper_chr_key = (pair, upper)
         lower_chr_key = (pair + 1, lower)
@@ -209,12 +212,13 @@ def _dominant_alignment_initial_state(raw_blocks):
     dominant_records = []
     for key in sorted(dominant_keys):
         stat = pair_stats[key]
-        display_block = max(
+        display_block = min(
             stat["blocks"],
             key=lambda b: (
-                mapq_rank(b.get("mapq")),
-                int(b.get("alnLen", 0) or 0),
-                float(b.get("identity", 0.0) or 0.0),
+                -mapq_rank(b.get("mapq")),
+                -int(b.get("alnLen", 0) or 0),
+                -float(b.get("identity", 0.0) or 0.0),
+                block_tiebreak(b),
             )
         )
         skeleton_blocks.append(display_block)
@@ -1676,15 +1680,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
     before_cap_count = len(current_scored_blocks)
     if block_mode and before_cap_count > block_limit:
         block_capped = True
-        current_scored_blocks = sorted(
-            current_scored_blocks,
-            key=lambda block: (
-                int(block.get("alnLen", 0) or 0),
-                float(block.get("identity", 0.0) or 0.0),
-                mapq_rank(block.get("mapq")),
-            ),
-            reverse=True,
-        )[:block_limit]
+        current_scored_blocks = sorted(current_scored_blocks, key=drawing_rank)[:block_limit]
 
     final_metrics = evaluate_final_metrics(
         current_scored_blocks, baseline, current_state,

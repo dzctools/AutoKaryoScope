@@ -1,0 +1,2 @@
+reference	query	caller	native_type	id	ref_chr	ref_start	ref_end	query_chr	query_start	query_end
+A	B	SyntheticExample	INV	example1	chrA	3000000	3200000	chrB	3000000	3200000

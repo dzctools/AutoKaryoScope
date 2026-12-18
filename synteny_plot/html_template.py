@@ -331,7 +331,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     body {
       background: white;
     }
-    .toolbar, #tooltip, .vDragLine {
+    .toolbar, #tooltip, #resizeHandle, #colorPicker, #sv-panel, .vDragLine {
       display: none !important;
     }
     #canvasWrap {
@@ -376,7 +376,6 @@ __CEN_DIALOG_STYLE__
 
   <span class="sep"></span>
 
-  <label class="check" id="svColorControl"><input id="svColorMode" type="checkbox" aria-controls="svTypeControls"/> Color links by event type</label>
   <span id="linkColorModeInfo">Links: chromosome and orientation colors</span>
   <label title="Show raw minus-strand PAF alignments without an active event color, including secondary hits">
     <input id="showReversePaf" type="checkbox"/> Reverse PAF links
@@ -386,7 +385,6 @@ __CEN_DIALOG_STYLE__
     Link highlight <input id="alignmentHighlightColor" type="color" value="#e68a14" aria-label="Alignment highlight color"/>
   </label>
   <button id="clearAlignmentHighlights" type="button" disabled>Clear highlights</button>
-  <span id="svTypeControls" class="svControls"></span>
   <span id="featureControls" class="svControls"></span>
   <a id="complexAtlasLink" hidden>Complex region view</a>
   <a id="centromereAtlasLink" hidden>Centromere details</a>
@@ -510,7 +508,6 @@ applyConfiguredCssColors();
 
 let turned = INIT_TURNS.map(x => new Set(x));
 let focus = [];  // [{row: number, chrs: ["chr1", ...]}, ...]
-let svColorMode = false;
 
 function updateChromDatalist(selectId, datalistId) {
   const rowIdx = parseInt(document.getElementById(selectId).value);
@@ -518,12 +515,12 @@ function updateChromDatalist(selectId, datalistId) {
   if (isNaN(rowIdx) || !GENOMES[rowIdx]) {
     // show all
     const allChr = sortedUniqChr();
-    datalist.innerHTML = allChr.map(c => '<option value="' + c + '">').join("\n");
+    datalist.replaceChildren(...allChr.map(c => new Option(c, c)));
     return;
   }
   const chrs = GENOMES[rowIdx].records.map(r => r.seq_id);
   const sorted = [...new Set(chrs)].sort(naturalSort);
-  datalist.innerHTML = sorted.map(c => '<option value="' + c + '">').join("\n");
+  datalist.replaceChildren(...sorted.map(c => new Option(c, c)));
 }
 
 function sortedUniqChr() {
@@ -540,7 +537,6 @@ document.getElementById("focusRow").addEventListener("change", function() { upda
 updateChromDatalist("turnRow", "turnChrList");
 updateChromDatalist("focusRow", "focusChrList");
 
-let visibleSvTypes = new Set();
 
 const svg = document.getElementById("plotSvg");
 const reversePaf = document.getElementById("showReversePaf");
@@ -553,8 +549,7 @@ document.getElementById("reversePafColor").addEventListener("input", e => {
   svg.style.setProperty("--reverse-paf-color", e.target.value);
 });
 const highlightedAlignments = new Set();
-const extraInversionLinks = CONFIG.inversionEvidenceLinks || [];
-const alignmentIndex = new Map([...BLOCKS, ...extraInversionLinks].map((block, index) => [block, index]));
+const alignmentIndex = new Map(BLOCKS.map((block, index) => [block, index]));
 const highlightColor = document.getElementById("alignmentHighlightColor");
 const clearHighlights = document.getElementById("clearAlignmentHighlights");
 highlightColor.addEventListener("input", () => svg.style.setProperty("--alignment-highlight", highlightColor.value));
@@ -586,49 +581,6 @@ const CEN_LINK = CEN_COLORS.link || "#BD1264";
 const cenToggle = document.getElementById("showCentromeres");
 cenToggle.addEventListener("change", draw);
 
-function svTypeOfBlock(b) {
-  // Presentation normality never asserts biological absence of SV.
-  if (b.displayStatus !== "sv" || !["CANDIDATE","TYPE_SUPPORTED"].includes(String(b.assessmentStatus || "").toUpperCase())) return "UNCLASSIFIED";
-  const kind = String(b.displayType || b.svType || "UNCLASSIFIED").toUpperCase();
-  const proof = b.svDisplayEvidence;
-  const r = proof?.record;
-  const key = [b.pair,b.upper,b.upperStart,b.upperEnd,b.lower,b.lowerStart,b.lowerEnd,b.strand];
-  if (!r || !Array.isArray(proof.supportKey) || key.some((v,i) => v == null || v !== proof.supportKey[i]) || proof.supportKey.length !== key.length) return "UNCLASSIFIED";
-  if (!["INV","FRAG_INV","INV_LIKE","INS","DEL"].includes(kind) || String(r.type || "").toUpperCase() !== kind || String(b.svType || "").toUpperCase() !== kind) return "UNCLASSIFIED";
-  const status = String(r.status || "").toUpperCase();
-  if (status !== String(b.assessmentStatus || "").toUpperCase()) return "UNCLASSIFIED";
-  const legacyInv = kind === "INV" && status === "CANDIDATE" && r.evidence?.reason === "bracketed_reverse_chain" && r.evidence?.mapping_scope === "retained_anchors_only";
-  const directionalGithub = ["INV","FRAG_INV"].includes(kind) && status === "CANDIDATE" && r.evidence?.reason === "github_direction_vote"
-    && r.evidence?.source === "github_direction_vote" && r.evidence?.formal_call === false;
-  const nativePafDirect = kind === "INV" && status === "CANDIDATE" && r.evidence?.reason === "native_paf_strand_direct"
-    && r.evidence?.source === "native_paf_strand_direct" && r.evidence?.direction_basis === "raw_paf_column5"
-    && r.evidence?.formal_call === false;
-  const typed = status === "TYPE_SUPPORTED" && r.formal_call === true;
-  const screened = kind === "INV_LIKE" && status === "CANDIDATE" && r.evidence?.reason === "bracketed_primary_core"
-    && r.evidence?.mapping_scope === "retained_anchors_only" && r.evidence?.formal_call === false;
-  const verified = kind === "INV" && status === "CANDIDATE" && r.evidence?.reason === "sequence_verified_reverse_gap" && r.evidence?.mapping_scope === "bracketed_assembly_sequences";
-  return legacyInv || directionalGithub || nativePafDirect || verified || screened || (typed && kind !== "INV_LIKE") ? kind : "UNCLASSIFIED";
-}
-
-function svDisplayFamily(type) {
-  return type === "FRAG_INV" ? "INV" : type;
-}
-
-function svColor(type) {
-  return SV_COLORS[type] || SV_COLORS.OTHER;
-}
-
-function collectSvTypes() {
-  const preferred = ["UNCLASSIFIED", "SYN", "INV", "PARTNER_SWITCH", "RECIPROCAL_TRANSLOCATION_LIKE",
-    "FUSION", "TRANS", "INS", "DEL", "INS_DEL"];
-  const found = new Set([...BLOCKS, ...extraInversionLinks].map(b => svDisplayFamily(svTypeOfBlock(b))));
-  const ordered = preferred.filter(x => found.has(x));
-  Array.from(found).sort().forEach(x => {
-    if (!ordered.includes(x)) ordered.push(x);
-  });
-  return ordered.length ? ordered : ["SYN"];
-}
-
 function fmtBp(x) {
   x = Number(x);
   if (x >= 1e9) return (x / 1e9).toFixed(2) + " Gb";
@@ -659,7 +611,11 @@ function makeSvgEl(tag, attrs) {
 }
 
 function showTip(html, event) {
-  tooltip.innerHTML = html;
+  tooltip.replaceChildren();
+  for (const [i, line] of String(html).split("<br>").entries()) {
+    if (i) tooltip.append(document.createElement("br"));
+    tooltip.append(document.createTextNode(line));
+  }
   positionTip(event);
 }
 
@@ -976,8 +932,7 @@ function displayChrColor(rowIndex, seqId) {
 }
 
 function linkColorForBlock(block, visual, wide) {
-    const svType = svDisplayFamily(svTypeOfBlock(block));
-  if (visual === "-" || svType === "INV" || svType === "FRAG_INV") {
+  if (visual === "-") {
     return cfgColor("inversion_link_color", cfgColor(wide ? "link_reverse" : "link_reverse_thin", "rgba(156, 163, 175, 0.62)"));
   }
   const base = displayChrColor(block.pair || 0, block.upper);
@@ -992,7 +947,7 @@ function showColorPicker(event, rowIndex, seqId) {
 
   const presets = chromosomePalette();
 
-  let html = `<div class="cp-title">${seqId}</div>`;
+  let html = `<div class="cp-title"></div>`;
   html += '<div class="cp-presets">';
   for (const c of presets) {
     const active = c === currentColor ? ' active' : '';
@@ -1013,6 +968,7 @@ function showColorPicker(event, rowIndex, seqId) {
   html += '</div>';
 
   cp.innerHTML = html;
+  cp.querySelector(".cp-title").textContent = seqId;
   cp.style.display = "block";
 
   // Position near click
@@ -1172,7 +1128,6 @@ function drawChromosomeScaleTicks(item, chrLen, baseY) {
 }
 
 function drawGlobalScaleBar(layout, records, y) {
-  const scaleBp = 50000000;
   let pixelsPerBp = null;
 
   for (const record of (records || [])) {
@@ -1181,7 +1136,16 @@ function drawGlobalScaleBar(layout, records, y) {
     pixelsPerBp = Math.abs(item.x1 - item.x0) / Number(record.length);
     if (Number.isFinite(pixelsPerBp) && pixelsPerBp > 0) break;
   }
-  if (!pixelsPerBp) return;
+  if (!Number.isFinite(pixelsPerBp) || pixelsPerBp <= 0) return;
+  const available = CONFIG.width - CONFIG.marginLeft - CONFIG.marginRight;
+  if (available <= 0) return;
+  // Keep the familiar 50 Mb bar on whole-genome maps. In a focused view,
+  // choose a 1/2/5 step in native bases that fits half the plot or less.
+  const limit = Math.min(50000000, available / (2 * pixelsPerBp));
+  const unit = 10 ** Math.floor(Math.log10(Math.max(1, limit)));
+  const scaleBp = (limit >= 5 * unit ? 5 : limit >= 2 * unit ? 2 : 1) * unit;
+  if (scaleBp * pixelsPerBp > available) return;
+  const labelBp = bp => fmtBp(bp).replace(".00 ", " ");
 
   // The bar follows the exact scale of the first visible genome row.
   const scaleWidth = scaleBp * pixelsPerBp;
@@ -1197,9 +1161,11 @@ function drawGlobalScaleBar(layout, records, y) {
   }));
   const scaleTicks = [
     {bp: 0, label: "0", anchor: "end", labelY: y + 38},
-    {bp: 10000000, label: "10 Mb", anchor: "middle", labelY: y - 18},
-    {bp: 50000000, label: "50 Mb", anchor: "start", labelY: y + 38}
+    {bp: scaleBp, label: labelBp(scaleBp), anchor: "start", labelY: y + 38}
   ];
+  if (scaleBp >= 5) {
+    scaleTicks.splice(1, 0, {bp: scaleBp / 5, label: labelBp(scaleBp / 5), anchor: "middle", labelY: y - 18});
+  }
   for (const tick of scaleTicks) {
     const x = x0 + (tick.bp / scaleBp) * scaleWidth;
     svg.appendChild(makeSvgEl("line", {
@@ -1216,13 +1182,15 @@ function drawGlobalScaleBar(layout, records, y) {
     });
     label.textContent = tick.label;
     svg.appendChild(label);
+    const box = label.getBBox();
+    if (box.x < 0) label.setAttribute("x", x - box.x);
+    if (box.x + box.width > CONFIG.width) label.setAttribute("x", x - (box.x + box.width - CONFIG.width));
   }
 }
 
 function drawLinks(layouts, blocks, rowYByOriginal) {
-  const evidenceBlocks = svColorMode ? blocks.concat(extraInversionLinks) : blocks;
-  const visibleBlocks = evidenceBlocks.filter(b => visibleSvTypes.has(svDisplayFamily(svTypeOfBlock(b))));
-  const wideThreshold = Number(CONFIG.wideRibbonThreshold || 300);
+  const visibleBlocks = blocks;
+  const wideThreshold = Number(CONFIG.wideRibbonThreshold ?? 300);
   const chrPairCounts = new Map();
   for (const b of visibleBlocks) {
     const key = chrPairKey(b.pair, b.upper, b.lower);
@@ -1289,15 +1257,14 @@ function drawLinks(layouts, blocks, rowYByOriginal) {
     let pathAttrs;
     let upperFillText = "";
     let lowerFillText = "";
-    const rawSvType = svTypeOfBlock(b);
-    const svType = svDisplayFamily(rawSvType);
     const autoLinkColor = linkColorForBlock(b, visual, useWideRibbon);
-    const useSVColor = svColorMode && svType !== "UNCLASSIFIED";
+    const callerRibbon = window.__svInstance?.linkStyle(b.alignmentId);
+    const useSVColor = !!callerRibbon;
     const ribbonStyle = useSVColor
-      ? {"style": `--sv-color: ${svColor(svType)}`}
+      ? {"style": `--sv-color: ${callerRibbon.color}`}
       : {"style": `fill:${autoLinkColor};stroke:${autoLinkColor}`};
     const thinStyle = useSVColor
-      ? {"style": `--sv-color: ${svColor(svType)};fill:none`}
+      ? {"style": `--sv-color: ${callerRibbon.color};fill:none`}
       : {"style": `fill:none;stroke:${autoLinkColor}`};
 
     if (useWideRibbon) {
@@ -1329,7 +1296,10 @@ function drawLinks(layouts, blocks, rowYByOriginal) {
 
     const path = makeSvgEl("path", pathAttrs);
     const marked = highlightedAlignments.has(b);
-    if (useSVColor && !path.dataset.ribbonSv) path.dataset.nativeSv = svType;
+    if (callerRibbon) {
+      path.dataset.ribbonSv = callerRibbon.type;
+      if (callerRibbon.caller) path.dataset.ribbonCaller = callerRibbon.caller;
+    }
     if (b.strand === "-" && !useSVColor) {
       path.dataset.reverseEvidence = "true";
     }
@@ -1359,11 +1329,8 @@ function drawLinks(layouts, blocks, rowYByOriginal) {
         `length: ${fmtInt(b.alnLen)} bp<br>` +
         upperFillText +
         lowerFillText +
-        (CONFIG.showSvControls===false?"":(svType==="UNCLASSIFIED" ? "No SV type decoration; native alignment only<br>" :
-          `Supports: ${rawSvType}${b.assessmentStatus ? " [" + b.assessmentStatus + "]" : ""}${b.svEventIds?.length ? " (" + b.svEventIds.join(", ") + ")" : ""}${b.svDescription ? " - " + b.svDescription : ""}${b.svDisplayEvidence?.record?.evidence?.source ? " - source: " + b.svDisplayEvidence.record.evidence.source : ""}<br>`)) +
-        (CONFIG.showSvControls!==false && svType!=="UNCLASSIFIED" && b.svConfidence !== undefined && b.svConfidence !== "" ? "SV confidence: " + b.svConfidence + "<br>" : "") +
         `identity: ${Number(b.identity).toFixed(4)}<br>` +
-        `MAPQ: ${b.mapq ?? "unavailable"}`,
+        `MAPQ: ${b.mapq === 255 ? "unavailable (255)" : b.mapq ?? "unavailable"}`,
         event
       );
     });
@@ -1785,74 +1752,6 @@ function drawFeatureLegend(counts, top) {
   return top;
 }
 
-function setupSvControls() {
-  const types = collectSvTypes();
-  visibleSvTypes = new Set(types);
-  if(CONFIG.showSvControls===false){
-    document.getElementById("svColorControl").style.display="none";
-    document.getElementById("svTypeControls").style.display="none";
-    return;
-  }
-
-  const wrap = document.getElementById("svTypeControls");
-  const modeInput = document.getElementById("svColorMode");
-  const modeInfo = document.getElementById("linkColorModeInfo");
-  modeInput.checked = extraInversionLinks.length > 0 || BLOCKS.some(b => svTypeOfBlock(b) !== "UNCLASSIFIED");
-  wrap.innerHTML = "";
-
-  for (const type of types) {
-    const label = document.createElement("label");
-    label.className = "check";
-
-    const input = document.createElement("input");
-    input.type = "checkbox";
-    input.checked = true;
-    input.dataset.svType = type;
-    input.addEventListener("change", () => {
-      if (input.checked) visibleSvTypes.add(type);
-      else visibleSvTypes.delete(type);
-      draw();
-    });
-
-    const text = document.createElement("span");
-    text.textContent = type;
-    label.append(input, text);
-    wrap.appendChild(label);
-    if (type !== "UNCLASSIFIED" && type !== "SYN") {
-      const picker = document.createElement("input");
-      picker.type = "color";
-      picker.className = "svTypeColor";
-      picker.value = normalizeHexColor(svColor(type)) || "#64748b";
-      picker.setAttribute("aria-label", type + " link color");
-      picker.addEventListener("input", () => {
-        SV_COLORS[type] = picker.value;
-        if (type === "INV") SV_COLORS.FRAG_INV = picker.value;
-        for (const path of svg.querySelectorAll(".link[data-native-sv]")) {
-          if (path.dataset.nativeSv === type || (type === "INV" && path.dataset.nativeSv === "FRAG_INV")) {
-            path.style.setProperty("--sv-color", picker.value);
-          }
-        }
-      });
-      wrap.appendChild(picker);
-    }
-  }
-
-  function updateColorMode() {
-    svColorMode = modeInput.checked;
-    modeInfo.textContent = svColorMode
-      ? "Links: event colors"
-      : "Links: chromosome and orientation colors";
-    for (const picker of wrap.querySelectorAll(".svTypeColor")) {
-      picker.hidden = !svColorMode;
-    }
-  }
-  updateColorMode();
-  modeInput.addEventListener("change", () => {
-    updateColorMode();
-    draw();
-  });
-}
-
 function renderTraceRows(genomes, layouts) {
   return genomes.map((genome, i) => {
     const row = genome.rowIndex !== undefined ? genome.rowIndex : i;
@@ -1964,7 +1863,7 @@ function draw() {
   canvasHeightInput.min = Math.ceil(canvasHeight - flexibleRowSpace());
   svg.setAttribute("viewBox", `0 0 ${canvasWidth} ${canvasHeight}`);
 
-  const visibleCount = current.blocks.filter(b => visibleSvTypes.has(svDisplayFamily(svTypeOfBlock(b)))).length;
+  const visibleCount = current.blocks.length;
   if (visibleCount === 0) {
     drawText(CONFIG.width / 2, CONFIG.height / 2, "No synteny blocks under current filters/view", "subTitle");
   }
@@ -2401,7 +2300,6 @@ document.getElementById("focusChr").addEventListener("keydown", function(e) {
   if (e.key === "Enter") focusChromosome();
 });
 
-setupSvControls();
 const chromosomeOrder = document.getElementById("chromosomeOrder");
 chromosomeOrder.value = CONFIG.chromosomeOrder && CONFIG.chromosomeOrder !== "synteny" ? "loaded" : "synteny";
 chromosomeOrder.addEventListener("change", draw);

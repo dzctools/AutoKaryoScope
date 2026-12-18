@@ -1,11 +1,10 @@
-name: synteny_plot
+name: autokys
 channels:
-  - bioconda
   - conda-forge
-  - defaults
+  - bioconda
 dependencies:
-  - python>=3.10
-  - minimap2
+  - python=3.12
   - pip
+  - minimap2
   - pip:
-    - -e .
+      - ".[plots]"

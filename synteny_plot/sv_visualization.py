@@ -31,14 +31,10 @@ def validate_bundle(bundle):
         if not isinstance(event.get('id'),str) or not event['id'] or event['id'] in seen:
             raise ValueError('Event IDs must be nonempty and unique')
         seen.add(event['id'])
-        if (event.get('caller') not in ('autokys','autokys-typed','syri','svim-asm')
-                and not (event.get('imported') and isinstance(event.get('caller'), str)
-                         and event['caller'].strip())):
-            raise ValueError('Unrecognized SV caller')
-        if not event.get('imported') and (event.get('type')=='FUSION' or str(event.get('status','')).upper() in ('UNCERTAIN','NOT_ASSESSED','LEGACY-UNVALIDATED','UNKNOWN','NOT_CALLED','NOT_EVALUATED','AMBIGUOUS','BOUNDARY_UNRESOLVED')):
-            raise ValueError('Legacy fusion labels and uncertain assessments cannot become SV glyphs')
-        if not event.get('imported') and event.get('caller') in ('autokys','autokys-typed') and str(event.get('status','')).upper() not in ('CANDIDATE','TYPE_SUPPORTED'):
-            raise ValueError('Unknown AutoKyS assessment cannot become an SV glyph')
+        caller = event.get("caller")
+        if (not isinstance(caller, str) or not caller.strip()
+                or caller.strip().lower() in {"autokys", "autokys-typed", "autokaryoscope"}):
+            raise ValueError("An external SV caller is required")
         if not event.get('ref') and not event.get('qry'):
             raise ValueError('An event needs at least one native interval')
         for side in (event.get('ref'),event.get('qry')):
@@ -89,39 +85,9 @@ _END = """
 """
 
 
-def attach_overview(page, *, draw_intervals=False, color_links=False):
+def attach_overview(page, *, draw_intervals=True, color_links=False):
     page = _replace(page, '<div id="canvasWrap">',
                     '<section id="sv-panel" aria-label="Structural variant evidence"></section>\n<div id="canvasWrap">')
-    if color_links:
-        # Reuse the existing ribbon renderer, including wide fill and thin stroke.
-        page = _replace(page, '''    const rawSvType = svTypeOfBlock(b);
-    const svType = svDisplayFamily(rawSvType);
-    const autoLinkColor = linkColorForBlock(b, visual, useWideRibbon);
-    const useSVColor = svColorMode && svType !== "UNCLASSIFIED";
-    const ribbonStyle = useSVColor
-      ? {"style": `--sv-color: ${svColor(svType)}`}
-      : {"style": `fill:${autoLinkColor};stroke:${autoLinkColor}`};
-    const thinStyle = useSVColor
-      ? {"style": `--sv-color: ${svColor(svType)};fill:none`}
-      : {"style": `fill:none;stroke:${autoLinkColor}`};''', '''    const rawSvType = svTypeOfBlock(b);
-    const svType = svDisplayFamily(rawSvType);
-    const autoLinkColor = linkColorForBlock(b, visual, useWideRibbon);
-    const callerRibbon = window.__svInstance?.linkStyle(b.alignmentId);
-    const useSVColor = !!callerRibbon || (!window.__svInstance && svColorMode && svType !== "UNCLASSIFIED");
-    const color = callerRibbon?.color || svColor(svType);
-    const ribbonStyle = useSVColor
-      ? {"style": `--sv-color: ${color}`}
-      : {"style": `fill:${autoLinkColor};stroke:${autoLinkColor}`};
-    const thinStyle = useSVColor
-      ? {"style": `--sv-color: ${color};fill:none`}
-      : {"style": `fill:none;stroke:${autoLinkColor}`};''')
-        page = _replace(page, '''    const path = makeSvgEl("path", pathAttrs);
-    const marked = highlightedAlignments.has(b);''', '''    const path = makeSvgEl("path", pathAttrs);
-    if (callerRibbon) {
-      path.dataset.ribbonSv = callerRibbon.type;
-      if (callerRibbon.caller) path.dataset.ribbonCaller = callerRibbon.caller;
-    }
-    const marked = highlightedAlignments.has(b);''')
     old_height = "innerHeight-toolbar.getBoundingClientRect().height"
     if old_height in page:
         page = _replace(page, old_height, old_height +
@@ -172,9 +138,9 @@ function describe""")
     x1:gutter+(r.end-r.start)*px, reversed:flipped.has(r.id), y:ges.get(r.id).bottom+5
   }));
   const shared = window.parent !== window
-    ? (window.parent.__svSharedState ||= {enabled:true,caller:"autokys",minimumMb:0,types:null}) : undefined;
+    ? (window.parent.__svSharedState ||= {enabled:true,caller:"all",minimumMb:0,types:null}) : undefined;
   window.__svInstance = AutoKySSVView.mount({id:"region",svg,container:host,bundle,
-    getAxes,sharedState:shared,onChange:()=>draw()});
+    getAxes,drawIntervals:true,sharedState:shared,onChange:()=>draw()});
   const selectedEvent = """ + selected + """;
   if(selectedEvent)host.dataset.selectedEvent=selectedEvent;
 """ + _END
@@ -218,7 +184,7 @@ function coverageLabel(metrics,kind){""")
     }));
   };
   window.__svInstance=AutoKySSVView.mount({id:"centromere",svg:$("alignment"),container:host,
-    bundle,getAxes,onChange:()=>drawAlignment()});
+    bundle,getAxes,drawIntervals:true,onChange:()=>drawAlignment()});
 """ + _END
     return _load_assets(page, adapter)
 
@@ -232,6 +198,17 @@ def bundled_loader(bundle):
  return JSON.parse(await new Response(stream).text());
 })();
 """
+
+
+def embedded_bundle(page):
+    """Recover only the compressed JSON from a standalone overview. Never evaluate scripts."""
+    if '<section id="sv-panel"' not in page:
+        return None
+    match = re.search(r'const bytes=Uint8Array[.]from[(]atob[(]"([A-Za-z0-9+/=]+)"[)]', page)
+    if not match:
+        raise ValueError("Missing embedded external SV data. Rebuild the map from the original SV file.")
+    raw = gzip.decompress(base64.b64decode(match[1], validate=True))
+    return validate_bundle(json.loads(raw))
 
 
 def write_assets(destination, bundle):

@@ -1,6 +1,7 @@
 """Optional assembly SV callers; their calls are not AutoKyS block labels."""
 
 import csv
+import gzip
 import json
 import os
 import re
@@ -11,26 +12,27 @@ import tempfile
 from contextlib import nullcontext
 from pathlib import Path
 
+from .utils import open_maybe_gzip
 from .fasta import is_fasta_input, read_fasta_records
 from .paf import iter_paf_records, paf_role_matches, sequence_lengths
 from .assembly_callers import ASSEMBLY_CALLERS, EXECUTABLES, add_options, requests, run_pair
 
 
-CALLERS = ("autokys", "syri", "svim-asm", *ASSEMBLY_CALLERS)
+CALLERS = ("syri", "svim-asm", *ASSEMBLY_CALLERS)
 FIELDS = ("pair", "reference", "query", "caller", "native_type", "id", "filter",
           "ref_chr", "ref_start", "ref_end", "query_chr", "query_start", "query_end",
           "ref_geometry", "query_geometry", "size_bp", "native_coordinates_json")
-SYRI_EVENTS = {"INV", "TRANS", "INVTR", "DUP", "INVDP", "CTX", "INVTX", "INS", "DEL", "HDR", "TDM", "CPL"}
+SYRI_EVENTS = {"INV", "TRANS", "INVTR", "DUP", "INVDP", "CTX", "INVTX", "INS", "DEL", "HDR", "TDM", "CPG", "CPL"}
+SYRI_NON_EVENTS = {"SYN", "NOTAL", "SNP", "SYNAL", "INVAL", "TRANSAL", "INVTRAL", "DUPAL", "INVDPAL"}
 EQX_CIGAR = re.compile(r"(?:[1-9][0-9]*[=XID])+")
 
 
 def add_caller_options(parser):
     parser.add_argument("--sv-caller", choices=CALLERS, action="append", default=None,
-                        help="Supported SV callers: %(choices)s. autokys runs the built-in candidate screen; "
+                        help="Supported external SV callers: %(choices)s. "
                              "External choices automatically run assembly-based tools and plot their results. "
                              "Repeat --sv-caller for separate caller layers (no consensus calling). "
-                             "Dependencies must be installed. dipcall also needs --sv-query-hap2; PAV needs --pav-dir. "
-                             "See docs/assembly-sv-callers.md for dependencies and detection limits.")
+                             "Dependencies must be installed. dipcall also needs --sv-query-hap2; PAV needs --pav-dir.")
     parser.add_argument("--syri-bin", default="syri", help="SyRI executable.")
     parser.add_argument("--svim-asm-bin", default="svim-asm", help="SVIM-asm executable.")
     parser.add_argument("--sv-samtools", default="samtools", help="SAMtools executable for SVIM-asm.")
@@ -42,9 +44,10 @@ def add_caller_options(parser):
 
 
 def prepare_callers(args, genome_paths):
-    callers = tuple(dict.fromkeys(args.sv_caller or (["autokys"] if args.detect_sv else [])))
-    args.detect_sv = "autokys" in callers
-    if (set(callers) - {"autokys"}) and not all(map(is_fasta_input, genome_paths)):
+    callers = tuple(dict.fromkeys(args.sv_caller or ()))
+    if not set(callers) <= set(CALLERS):
+        raise ValueError("Only external SV callers are supported: " + ", ".join(CALLERS))
+    if callers and not all(map(is_fasta_input, genome_paths)):
         raise ValueError("External SV callers require assembly FASTAs, including when --pafs is supplied; .fai/BED are not sequences.")
     if args.svim_asm_max_size is not None and args.svim_asm_max_size < 40:
         raise ValueError("--svim-asm-max-size must be >=40 bp (upstream minimum SV size).")
@@ -126,7 +129,8 @@ def _syri_span(a, b):
 
 def parse_syri(path, *, include_details=False):
     """Normalize syri.out spans and remove the padding from SyRI 1.8 indels."""
-    with Path(path).open() as src:
+    with open_maybe_gzip(path, "rt") as src:
+        recognized = False
         for lineno, line in enumerate(src, 1):
             if not line.strip() or line.startswith("#"):
                 continue
@@ -134,9 +138,15 @@ def parse_syri(path, *, include_details=False):
             if len(f) < 11:
                 raise ValueError(f"Malformed SyRI row in {path}:{lineno}")
             kind = f[10]
-            if kind not in SYRI_EVENTS:
+            if kind in SYRI_NON_EVENTS:
+                recognized = True
                 continue
+            if kind not in SYRI_EVENTS:
+                raise ValueError(f"Unsupported SyRI annotation {kind!r} in {path}:{lineno}")
+            recognized = True
             ref, query = _syri_span(f[1], f[2]), _syri_span(f[6], f[7])
+            if any(value != "" and value < 0 for value in (*ref, *query)):
+                raise ValueError(f"Invalid 1-based SyRI coordinate in {path}:{lineno}")
             reversed_query = "INV" in f[9]
             if kind == "INS":
                 anchor = ref[1]
@@ -160,6 +170,8 @@ def parse_syri(path, *, include_details=False):
                           ref_chr=f[0], ref_start=f[1], ref_end=f[2], query_chr=f[5],
                           query_start=f[6], query_end=f[7], parent=f[9])
             yield (*event, rg, qg, size, json.dumps(native, separators=(",", ":")))
+        if not recognized:
+            raise ValueError(f"No SyRI records in {path}")
 
 
 def _geometry(span):
@@ -267,15 +279,21 @@ def _svim_coordinates(kind, pos, ref, alt, end, svlen):
 
 
 def parse_svim(path, *, include_details=False):
-    with Path(path).open() as src:
-        got_header = False
+    with open_maybe_gzip(path, "rt") as src:
+        header = None
         for lineno, line in enumerate(src, 1):
             if line.startswith("#CHROM\t"):
-                got_header = True
+                columns = line.rstrip("\r\n").split("\t")
+                if header is not None or columns[:8] != ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]:
+                    raise ValueError(f"Invalid SVIM-asm VCF header in {path}:{lineno}")
+                header = columns
             if line.startswith("#") or not line.strip():
                 continue
             try:
-                chrom, pos, name, ref, alt, _, filt, info, *_ = line.rstrip("\r\n").split("\t")
+                fields = line.rstrip("\r\n").split("\t")
+                if not header or len(fields) != len(header):
+                    raise ValueError("missing VCF header or inconsistent column count")
+                chrom, pos, name, ref, alt, _, filt, info = fields[:8]
                 tags = dict(tag.split("=", 1) for tag in info.split(";") if "=" in tag)
                 kind = tags["SVTYPE"]
                 end = _optional_info_int(tags, "END")
@@ -293,7 +311,7 @@ def parse_svim(path, *, include_details=False):
                 yield event
             except (ValueError, KeyError) as exc:
                 raise ValueError(f"SVIM-asm VCF {path}:{lineno}: {exc}") from exc
-        if not got_header:
+        if not header:
             raise ValueError(f"Missing VCF header: {path}")
 
 
@@ -337,7 +355,19 @@ def _call_pair(caller, ref, qry, paf, preset, args, exes, work, manifest):
                            stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", check=False)
     version_lines = probe.stdout.splitlines()
     manifest["caller_version"] = version_lines[0] if probe.returncode == 0 and version_lines else None
+    def uncompress(path, filename):
+        if not str(path).endswith(".gz"):
+            return path
+        destination = work / filename
+        with gzip.open(path, "rb") as src, destination.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        manifest.setdefault("decompressed_inputs", []).append(dict(source=str(path), destination=str(destination)))
+        return destination
+
+    ref = uncompress(ref, "ref.fa")
     if caller == "syri":
+        qry = uncompress(qry, "query.fa")
+        paf = uncompress(paf, "input.paf")
         _run([exes[caller], "-c", paf, "-F", "P", "-r", ref, "-q", qry,
               "--dir", str(work) + "/", "--nc", max(1, args.threads), "--nosnp"], work, manifest)
         expected = work / "syri.out"
@@ -350,12 +380,11 @@ def _call_pair(caller, ref, qry, paf, preset, args, exes, work, manifest):
         bam = work / "alignments.bam"
         _run([exes["samtools"], "sort", "-@", n - 1, "-o", bam, work / "alignments.sam"], work, manifest)
         _run([exes["samtools"], "index", bam], work, manifest)
-        # Create missing indexes beside a symlink rather than in the input directory.
-        if not Path(str(ref) + ".fai").exists():
-            local_ref = work / ("reference.fa.gz" if str(ref).endswith(".gz") else "reference.fa")
-            local_ref.symlink_to(ref)
-            _run([exes["samtools"], "faidx", local_ref], work, manifest)
-            ref = local_ref
+        # Build a fresh run-local index. A .fai beside the input may be stale.
+        local_ref = work / "reference.fa"
+        local_ref.symlink_to(ref)
+        _run([exes["samtools"], "faidx", local_ref], work, manifest)
+        ref = local_ref
         cmd = [exes[caller], "haploid", "--symbolic_alleles"]
         if args.svim_asm_max_size is not None:
             cmd.extend(["--max_sv_size", args.svim_asm_max_size])
@@ -368,21 +397,35 @@ def _call_pair(caller, ref, qry, paf, preset, args, exes, work, manifest):
     return parser(expected, include_details=True)
 
 
-def run_external_callers(callers, exes, gen, labels, inputs, args, out_prefix):
-    callers = [c for c in callers if c != "autokys"]
+def run_external_callers(callers, exes, gen, labels, inputs, args, out_prefix, *, records_all=None):
+    if not set(callers) <= set(CALLERS):
+        raise ValueError("Unsupported external caller")
+    callers = tuple(dict.fromkeys(callers))
     if not callers:
         return
-    root = Path(str(out_prefix) + ".external_sv")
+    if len(gen) < 2 or len(gen) != len(labels) or len(set(labels)) != len(labels):
+        raise ValueError("External SV calls require a unique label for every assembly and at least one pair")
+    gen = [str(Path(path).resolve()) for path in gen]
+    from .sv_import import _coordinate_sides, _validate_remote
+    if records_all is None:
+        records_all = [read_fasta_records(path) for path in gen]
+    if len(records_all) != len(gen):
+        raise ValueError("Missing assembly inventory for external SV calls")
+    lengths = {label: {r["seq_id"]: r["length"] for r in inventory}
+               for label, inventory in zip(labels, records_all)}
+    root = Path(str(out_prefix) + ".external_sv").resolve()
     root.mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run-", dir=root))
     manifest = []
-    table = work / "calls.tsv"
+    table = work / "calls.tsv.partial"
     manifest_path = work / "runs.json"
     with table.open("w", newline="") as dst:
         writer = csv.writer(dst, delimiter="\t", lineterminator="\n")
         writer.writerow(FIELDS)
         for i in range(len(gen) - 1):
             paf, preset = inputs.get(i, (None, None))
+            if paf is not None:
+                paf = str(Path(paf).resolve())
             for caller in callers:
                 pair_dir = work / f"pair{i}.{caller}"
                 pair_dir.mkdir()
@@ -394,14 +437,22 @@ def run_external_callers(callers, exes, gen, labels, inputs, args, out_prefix):
                 try:
                     if caller == "syri" and paf is None:
                         raise ValueError("No PAF selected by AutoKyS for this pair.")
-                    calls = list(_call_pair(caller, gen[i], gen[i+1], paf, preset, args, exes, pair_dir, row))
-                    writer.writerows((i, labels[i], labels[i+1], caller, *event) for event in calls)
-                    row.update(status="ok", calls=len(calls))
-                except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                    count = 0
+                    for event in _call_pair(caller, gen[i], gen[i+1], paf, preset, args, exes, pair_dir, row):
+                        comparison = (labels[i], labels[i+1])
+                        fields = (i, *comparison, caller, *event)
+                        normalized = dict(zip(FIELDS, fields))
+                        _coordinate_sides(normalized, comparison, lengths)
+                        _validate_remote(json.loads(normalized["native_coordinates_json"]), comparison, lengths)
+                        writer.writerow(fields)
+                        count += 1
+                    row.update(status="ok", calls=count)
+                except (OSError, ValueError, RuntimeError, KeyError, csv.Error, EOFError) as exc:
                     row.update(status="failed", error=str(exc))
                 finally:
                     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"[external SV results] {table}", file=sys.stderr)
     if any(r["status"] == "failed" for r in manifest):
         raise RuntimeError(f"External SV caller failure; inspect {manifest_path}. Failed pairs are not zero-call results.")
+    table = table.rename(work / "calls.tsv")
+    print(f"[external SV results] {table}", file=sys.stderr)
     return table

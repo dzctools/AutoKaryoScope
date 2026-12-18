@@ -1,6 +1,5 @@
 """Readable configuration provenance without changing scientific defaults."""
 import argparse
-from copy import copy
 import json
 import math
 from pathlib import Path
@@ -17,12 +16,12 @@ INACTIVE = frozenset({
 BASIC = frozenset({
     'help','help_all','version','genomes','genome_labels','pafs','outdir','prefix',
     'config','write_config_template','preset','threads','min_chr_len','seed','order',
-    'asa_method','auto_tune_paf','detect_sv','sv_mode','sv_caller','feature_bed','centromeres',
+    'asa_method','auto_tune_paf','block','block_limit','max_blocks','sv_caller','feature_bed','centromeres',
     'explain_config','print_effective_config',
     'sv_caller_file','sv_caller_file_format',
     'sv_query_hap2','pav_dir',
 })
-MANUAL_FILTERS = frozenset({'min_block','min_mapq','min_identity','min_pair_aln','max_bottom_per_top'})
+MANUAL_FILTERS = frozenset({'min_block','min_mapq','min_identity','min_pair_aln','min_pair_blocks','max_bottom_per_top'})
 DISPLAY = frozenset({'width','height','margin_left','margin_right','top_y','row_gap','bar_height',
                      'gap_ratio','curvature','link_opacity','min_line_width','max_line_width',
                      'wide_ribbon_threshold','order','turn','title'})
@@ -35,7 +34,7 @@ def configure_help(parser, full=False):
             action._autokys_original_help=action.help
         original=action._autokys_original_help
         action.help=original if full or action.dest in BASIC else argparse.SUPPRESS
-    parser.epilog=('Use --help-all for advanced/compatibility options. Existing commands remain supported. '
+    parser.epilog=('Use --help-all for advanced/compatibility options. '
                    'Use --explain-config or --print-effective-config to inspect sources and activation scopes. '
                    'Subcommands: overview, region, region-plate, annotate and centromere-*; append --help to one command.')
 
@@ -101,28 +100,44 @@ def activation(dest,args):
         if dest == 'min_block' and args.auto_tune_paf and getattr(args, 'asa_method', SYNTENY_GUIDED) in RETENTION_METHODS:
             explicit = bool(getattr(args, 'asa_min_block_explicit', False))
             return dict(active=explicit, status='explicit_admission_floor' if explicit else 'default_diagnostic_only',
-                        reason='An explicitly supplied min_block excludes shorter rows before full/redesigned optimization; the default is diagnostic only')
+                        reason='An explicitly supplied min_block excludes shorter rows before constrained optimization; the default is diagnostic only')
         return dict(active=not args.auto_tune_paf,status='manual_filter' if not args.auto_tune_paf else 'diagnostic_only',reason='ASA derives its initial thresholds from the dominant skeleton; these values only produce an initial diagnostic under auto mode')
     if dest in {'auto_min_chr_len_floor','auto_min_chr_len_ratio'}:
         return dict(active=args.min_chr_len==0,status='conditional',reason='Only used when min_chr_len=0')
     if dest in {'asa_method','asa_retention','asa_pair_support'}:
-        active=args.auto_tune_paf and (dest=='asa_method' or getattr(args,'asa_method',SYNTENY_GUIDED)!=SYNTENY_GUIDED)
+        active = args.auto_tune_paf and (
+            dest == 'asa_method' or args.asa_method in (*RETENTION_METHODS, 'score')
+            or (dest == 'asa_pair_support' and args.asa_method == 'partner'))
         return dict(active=active,status='experimental_asa' if active else 'inactive_asa',reason='Selects ASA variant; retention applies to score and both constrained methods. Partner support also applies to partner')
     if dest.startswith('optimizer_'):
-        return dict(active=args.auto_tune_paf,status='advanced_internal',reason='ASA enabled; supplied through advanced.optimizer, not ordinary CLI flags')
-    if dest.startswith('typed_'):
-        return dict(active=args.detect_sv and args.sv_mode=='typed-experimental',status='typed_profile',reason='Typed mode reads selected native PAF before drawing filters')
-    if dest.startswith('event_'):
-        return dict(active=args.detect_sv and args.sv_mode=='legacy',status='legacy_event_profile',reason='Legacy assessment only; not the typed profile')
-    if dest in {'min_inv_size','min_gap_size','min_partner_coverage'}:
-        return dict(active=True,status='legacy_or_display_mask',reason='Legacy event thresholds also feed the display-only orientation mask; not typed event minima')
-    if dest in {'weak_pair_ratio','min_weak_pair_blocks'}:
-        return dict(active=args.clean_weak_pairs,status='conditional',reason='Only used when clean_weak_pairs=True')
-    if dest in {'block','block_limit'}:return dict(active=args.auto_tune_paf and getattr(args,'asa_method',SYNTENY_GUIDED) in {SYNTENY_GUIDED,'dedup','partner'} and (args.block if dest=='block_limit' else True),status='conditional',reason='Block-mode behavior is evaluated inside ASA')
+        return dict(active=args.auto_tune_paf and args.asa_method in (SYNTENY_GUIDED, 'dedup', 'partner'),
+                    status='advanced_internal', reason='Annealing settings for guided search and related ablations')
+    if dest in {'clean_weak_pairs','weak_pair_ratio','min_weak_pair_blocks'}:
+        return dict(active=(not args.auto_tune_paf or args.asa_method == SYNTENY_GUIDED)
+                    and (dest == 'clean_weak_pairs' or args.clean_weak_pairs), status='conditional',
+                    reason='Optional cleanup in manual and synteny-guided modes')
+    if dest in {'max_partners_per_chr','partner_cap_mode'}:
+        active = (args.auto_tune_paf and args.asa_method not in RETENTION_METHODS
+                  or not args.auto_tune_paf and args.clean_weak_pairs and dest == 'max_partners_per_chr')
+        return dict(active=active, status='conditional',
+                    reason='Count-based partner cap. Constrained methods use it only for initial diagnostics.')
+    if dest == 'cap_to_target_blocks':
+        return dict(active=args.auto_tune_paf, status='conditional', reason='Drawing targets apply in automatic mode')
+    if dest in {'sv_caller', 'sv_caller_file', 'sv_caller_file_format'}:
+        return dict(active=bool(args.sv_caller if dest == 'sv_caller' else args.sv_caller_file),
+                    status='external_caller', reason='External software execution or result import only')
+    if dest in {'block', 'block_limit'}:
+        return dict(active=dest=='block' or args.block, status='drawing_cap',
+                    reason='--block activates a hard limit per adjacent pair. Guided ASA also uses an early stop.')
+    if dest == 'max_blocks':
+        return dict(active=args.max_blocks>0, status='drawing_cap', reason='Final plot-wide cap. Zero disables it.')
     if dest in {'target_blocks','target_blocks_per_pair'}:
-        return dict(active=args.auto_tune_paf and args.cap_to_target_blocks,status='conditional_cap_otherwise_report',reason='Not an ASA convergence target; drawing cap only when enabled')
-    if dest in {'final_noise_continuity_gap','final_noise_borderline_ratio'}:
-        return dict(active=args.final_noise_filter,status='conditional',reason='Noise scoring/final cleanup only when enabled')
+        return dict(active=args.auto_tune_paf and args.cap_to_target_blocks and getattr(args,dest)>0,
+                    status='conditional_cap_otherwise_report',reason='Draw cap only when enabled and positive')
+    if dest in {'final_noise_filter','final_noise_continuity_gap','final_noise_borderline_ratio'}:
+        return dict(active=(not args.auto_tune_paf or args.asa_method not in RETENTION_METHODS)
+                    and (dest == 'final_noise_filter' or args.final_noise_filter),
+                    status='conditional', reason='Noise scoring or cleanup outside the two constrained methods')
     if dest in DISPLAY:return dict(active=True,status='display',reason='Controls representation, not biological event evidence')
     from .assembly_callers import ASSEMBLY_CALLERS, EXECUTABLES, REQUIREMENTS
     if dest in {name.replace('-', '_') + '_bin' for name in EXECUTABLES}:
@@ -142,7 +157,7 @@ def activation(dest,args):
                else {'svim-asm','paftools'} if dest=='sv_alignment_preset' else {'svim-asm'})
         return dict(active=bool(users & selected),status='external_caller',reason='Only used when the corresponding external caller is selected')
     if dest in {'top_genome','bottom_genome','top_label','bottom_label'}:
-        return dict(active=not bool(args.genomes),status='legacy_alias',reason='Two-genome aliases; use --genomes and --genome-labels')
+        return dict(active=not (args.genomes or args.positional_genomes),status='legacy_alias',reason='Two-genome aliases; use --genomes and --genome-labels')
     if dest=='paf':
         return dict(active=bool(args.paf) and not bool(args.pafs),status='legacy_alias',reason='Two-genome alias; use --pafs')
     if dest in {'explain_config','print_effective_config','help_all','write_config_template','version'}:
@@ -152,30 +167,23 @@ def activation(dest,args):
 
 def describe(parser,args,base_defaults,config_parameters,argv,optimizer_meta):
     explicit=explicit_destinations(parser,argv)
-    actions={}
-    for action in parser._actions:actions.setdefault(action.dest,[]).append(action)
     parameters={}
-    active_args=copy(args)
-    active_args.detect_sv='autokys' in (args.sv_caller or (['autokys'] if args.detect_sv else []))
     for dest,value in vars(args).items():
         if dest=='color_config':continue
-        aliases=[flag for action in actions.get(dest,[]) for flag in action.option_strings]
         source='command_line' if dest in explicit else 'config.parameters' if dest in config_parameters else 'default'
         if dest.startswith('optimizer_'):
             key={'optimizer_rounds':'rounds','optimizer_start_temp':'start_temperature','optimizer_cooling':'cooling'}[dest]
             source=optimizer_meta[key]['source']
         default={'optimizer_rounds':200,'optimizer_start_temp':5.0,'optimizer_cooling':.97}.get(dest,base_defaults.get(dest))
-        parameters[dest]=dict(value=value,requested=value,effective=value,default=default,source=source,**activation(dest,active_args))
-        if dest=='detect_sv':
-            parameters[dest].update(effective=active_args.detect_sv,effective_source='resolved_caller_selection')
+        parameters[dest]=dict(value=value,requested=value,effective=value,default=default,source=source,**activation(dest,args))
     return dict(schema='autokys.effective_config.v1',phase='declared_before_input',phases=[dict(name='declared_before_input')],parameters=parameters,
                 optimizer=optimizer_meta,
                 data_derived_pending=['selected chromosome cutoff/fallback','dominant skeleton and per-pair ASA thresholds','mapping preset selection','automatic margins/height','HTML input chromosome order and display-only flips'],
                 browser_layout=dict(status='not_yet_rendered',actual_order_source='SVG metadata autokys-render-trace, window.AUTOKARYOSCOPE_RENDER_TRACE or Export layout trace JSON; not inferred from loaded order'),
                 formulas=dict(auto_min_chr_len='max(auto_min_chr_len_floor, longest_sequence_length * auto_min_chr_len_ratio) when min_chr_len=0; retain longest if selection is empty',
                               auto_height='top_y + row_gap * (number_of_genomes - 1) + 170 when height=0',
-                              per_pair_threads='max(1, threads // max(1,min(pair_workers,number_of_adjacent_pairs)))'),
-                non_dependencies=['Plot width/density does not determine biological SV minimum size or evidence flanks','Event minimum size does not determine independent CIGAR flank/identity/compound rules'],
+                              per_pair_threads='max(1, threads // max(1,min(threads,pair_workers,number_of_adjacent_pairs)))'),
+                non_dependencies=['External event records are independent of the final drawing caps'],
                 warning='Pre-input configuration is not the final data-derived ASA state, evidence of biological normality, or a claim of optimal defaults.')
 
 

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Chromosome ordering and display-only flip parsing."""
 
+import sys
+
 from .filters import count_chr_pair_blocks
 from .utils import natural_key, split_csv
 

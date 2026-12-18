@@ -22,21 +22,16 @@ def link_overview(overview, region_name):
                             '">Complex region view</a> <span class="sep"></span>',1)
 
 
-def export_region(manifest, output, overview_name=None, mark=False, native_blocks=()):
+def export_region(manifest, output, overview_name=None, mark=False):
     from .complex_view import render_region_html
     from .complex_multiplicity import mark_multimaps
     data = build_region_data(Path(manifest))
-    if native_blocks:
-        from .region_sv import attach_native_support
-        attach_native_support(data, native_blocks)
     if mark:
         data = mark_multimaps(data)
     page = render_region_html(data,overview_href=overview_name)
     fields = ["upper","lower","us","ue","ls","le","strand","kind","identity","mapq","tp","source",
               "source_line","paired_bp","ambiguity","ambiguity_evidence","source_file","evidence_type",
               "identity_basis","paf_us","paf_ue","paf_ls","paf_le","mapq_raw"]
-    if any("nativeSvType" in link for link in data["links"]):
-        fields.extend(["nativeSvType", "nativeSvIds"])
     dest = Path(output)
     audit = dest.with_suffix(".audit.json")
     table = dest.with_suffix(".links.tsv")
@@ -95,20 +90,17 @@ def main(argv=None):
     try:
         source=a.manifest
         overview=None
-        native_blocks = []
         reserved=[a.output,a.output.with_suffix(".links.tsv"),a.output.with_suffix(".audit.json")]
         if a.overview:
             reserved.append(sibling)
         if any(x.exists() for x in reserved):
             raise ValueError("Choose a fresh output prefix; existing outputs will not be overwritten")
         if a.overview:
-            from .refresh_centromeres import load_plot
-            native_blocks = load_plot(a.overview)["BLOCKS"]
             overview=link_overview(a.overview.read_text(encoding="utf-8"),a.output.name)
         if a.realign:
             source=align_windows(source,a.output.with_suffix(".alignment"),a.minimap2,a.samtools,
                                  a.threads,a.secondary,a.preset)
-        stats=export_region(source,a.output,sibling.name if overview is not None else None,a.flag_multimaps,native_blocks=native_blocks)
+        stats=export_region(source,a.output,sibling.name if overview is not None else None,a.flag_multimaps)
         if overview is not None:
             with sibling.open("x",encoding="utf-8") as f:
                 f.write(overview)
