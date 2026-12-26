@@ -51,24 +51,32 @@ def assemble(inventory, windows, links, manifests, out):
         attach(w["species"],w["chrom"],s,e,candidate=c,tiles=w.get("tiles",[]))
     local_edges=set()
     ribbons=[]
+    def species_key(row):
+        # Prefer the inventory identifier. Preserve the legacy display label
+        # convention for manifests which did not supply a species separately.
+        key = row["species"]
+        if key == row["label"] and (key, row["chrom"]) not in indexed:
+            return key.replace(" ", "_")
+        return key
+
     for i,manifest in enumerate(manifests,1):
         d=build_region_data(manifest)
         rows={r["id"]:r for r in d["rows"]}
         href=f"locus_{i}.html"
         export_region(manifest,out/href,"index.html",mark=True)
         for r in rows.values():
-            w=attach(r["label"].replace(" ","_"),r["chrom"],r["start"],r["end"])
+            w=attach(species_key(r),r["chrom"],r["start"],r["end"])
             w["details"].append(href)
         for p in d["stats"]["pairs"]:
             if p["paf_provided"]:
                 a,b=rows[p["upper"]],rows[p["lower"]]
-                local_edges.add((a["label"].replace(" ","_"),a["chrom"],a["start"],a["end"],
-                                 b["label"].replace(" ","_"),b["chrom"],b["start"],b["end"]))
+                local_edges.add((species_key(a),a["chrom"],a["start"],a["end"],
+                                 species_key(b),b["chrom"],b["start"],b["end"]))
         for p in d["links"]:
             if p["kind"]!="alignment":
                 continue
             a,b=rows[p["upper"]],rows[p["lower"]]
-            ribbons.append(dict(upperSpecies=a["label"].replace(" ","_"),lowerSpecies=b["label"].replace(" ","_"),
+            ribbons.append(dict(upperSpecies=species_key(a),lowerSpecies=species_key(b),
                 upperChr=a["chrom"],lowerChr=b["chrom"],us=p["us"],ue=p["ue"],ls=p["ls"],le=p["le"],
                 source=f"Window alignment {i}: {p['source']}",source_line=p["source_line"],strand=p["strand"]))
     edge_lookup={}

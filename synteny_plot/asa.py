@@ -1,4 +1,4 @@
-"""Experimental information-constrained ASA; the original tuner remains unchanged.
+"""ASA admission, guided annealing and information-constrained filtering.
 
 Coordinate runs store direction, intercept and half-open upper intervals, never
 individual bases. Exact direction-labelled information and endpoint proxies are
@@ -14,8 +14,9 @@ import math
 import re
 
 from . import autotune
-from .filters import (apply_filter_params, filter_blocks_basic, interval_union_length,
-                      mapq_rank, prune_chr_partners_by_block_count)
+from .filters import (_rank_chr_partner_pairs, collect_matched_chr_ids,
+                      apply_filter_params, filter_blocks_basic, interval_union_length,
+                      mapq_rank, placement_priority, prune_chr_partners_by_block_count)
 
 DEFAULT_RETENTION = .95
 DEFAULT_PAIR_SUPPORT = .10
@@ -24,6 +25,9 @@ INFORMATION_CONSTRAINED = "information-constrained"
 SYNTENY_CONSTRAINED = "synteny-constrained"
 RETENTION_METHODS = (INFORMATION_CONSTRAINED, SYNTENY_CONSTRAINED)
 METHODS = (SYNTENY_GUIDED, *RETENTION_METHODS, "dedup", "score", "partner")
+SEARCH_METHODS = (SYNTENY_GUIDED, "greedy", "coordinate", "random")
+BUDGET_METHODS = ("ml", "coverage-greedy")
+FILTER_METHODS = ("asa", *BUDGET_METHODS, *SEARCH_METHODS, *RETENTION_METHODS, "manual", "none")
 _METHOD_ALIASES = {"original": SYNTENY_GUIDED, "full": INFORMATION_CONSTRAINED,
                    "redesigned": INFORMATION_CONSTRAINED}
 
@@ -41,7 +45,7 @@ def pair_key(b):
 
 def _fingerprint(b):
     keys = ("pair", "upper", "lower", "upperStart", "upperEnd", "lowerStart", "lowerEnd",
-            "strand", "alnLen", "identity", "mapq", "cigar", "cg", "_asa_segments")
+            "strand", "alnLen", "identity", "mapq", "cigar", "cg", "_asa_segments", "pafType", "asaGeometry")
     return hashlib.sha256(json.dumps({k: b[k] for k in keys if k in b}, sort_keys=True,
                                     separators=(",", ":")).encode()).hexdigest()[:24]
 
@@ -51,11 +55,16 @@ def ensure_alignment_ids(blocks):
     counts = Counter()
     output = []
     used = set()
+    # Mixed explicit/generated IDs retain the original occurrence numbering.
+    named = isinstance(blocks, (list, tuple)) and all(b.get("alignmentId") for b in blocks)
     for original in blocks:
         b = dict(original)
-        digest = _fingerprint(b)
-        counts[digest] += 1
-        identity = str(b.get("alignmentId") or f"a{digest}.{counts[digest]}")
+        if named:
+            identity = str(b["alignmentId"])
+        else:
+            digest = _fingerprint(b)
+            counts[digest] += 1
+            identity = str(b.get("alignmentId") or f"a{digest}.{counts[digest]}")
         if identity in used:
             raise ValueError(f"Duplicate explicit alignmentId: {identity}")
         b["alignmentId"] = identity
@@ -64,7 +73,7 @@ def ensure_alignment_ids(blocks):
     return output
 
 
-def cigar_segments(block, *, cigar=None, reversed_roles=False):
+def cigar_segments(block, *, cigar=None, reversed_roles=False, paf_tags=(), paf_nmatch=None):
     """Return (strand, intercept, upper start, upper end) exact paired runs.
 
     CIGAR is in PAF target/query order. For direct synthetic blocks it is in
@@ -72,24 +81,50 @@ def cigar_segments(block, *, cigar=None, reversed_roles=False):
     Malformed CIGAR and inconsistent consumption are rejected, never labelled exact.
     """
     if cigar is None and "_asa_segments" in block:
-        return tuple(tuple(x) for x in block["_asa_segments"])
+        runs = block["_asa_segments"]
+        return runs if isinstance(runs, tuple) else tuple(tuple(x) for x in runs)
     cigar = cigar if cigar is not None else block.get("cigar", block.get("cg"))
     if not cigar:
         return None
     if cigar.startswith("cg:Z:"):
         cigar = cigar[5:]
-    tokens = re.findall(r"([0-9]+)([MIDN=X])", cigar)
-    if not tokens or "".join(n + op for n, op in tokens) != cigar or any(int(n) <= 0 for n, _ in tokens):
+    # M, = and X all move both coordinates by the same amount. Collapse
+    # adjacent paired operations before projecting them onto either axis.
+    # Any positive I/D/N breaks adjacency on at least one axis.
+    ops = []
+    paired = parsed = equal = unspecified = 0
+    for value, op in re.findall(r"([0-9]+)([MIDN=X])", cigar):
+        parsed += len(value) + 1
+        n = int(value)
+        if n <= 0:
+            raise ValueError("Unsupported or malformed PAF CIGAR")
+        if op in "M=X":
+            paired += n
+            if op == "=":
+                equal += n
+            elif op == "M":
+                unspecified += n
+        else:
+            if paired:
+                ops.append((paired, "M"))
+                paired = 0
+            ops.append((n, op))
+    # Regex matches are non-overlapping. Equal lengths prove full coverage
+    # without reconstructing a second copy of a long CIGAR.
+    if not parsed or parsed != len(cigar):
         raise ValueError("Unsupported or malformed PAF CIGAR")
+    if paired:
+        ops.append((paired, "M"))
     target, query = ("lower", "upper") if reversed_roles else ("upper", "lower")
     t = int(block[target + "Start"])
     positive = block.get("strand", "+") == "+"
     q = int(block[query + ("Start" if positive else "End")]) - (0 if positive else 1)
     runs = []
-    consumed_t = consumed_q = 0
-    for value, op in tokens:
-        n = int(value)
-        if op in {"M", "=", "X"}:
+    consumed_t = consumed_q = columns = 0
+    for n, op in ops:
+        if op != "N":
+            columns += n
+        if op == "M":
             if reversed_roles:
                 start, end = (q, q + n) if positive else (q - n + 1, q + 1)
                 offset = t - q if positive else t + q
@@ -97,15 +132,29 @@ def cigar_segments(block, *, cigar=None, reversed_roles=False):
                 start, end = t, t + n
                 offset = q - t if positive else q + t
             runs.append(("+" if positive else "-", offset, start, end))
-        if op in {"M", "=", "X", "D", "N"}:
+        if op != "I":
             t += n
             consumed_t += n
-        if op in {"M", "=", "X", "I"}:
+        if op in "MI":
             q += n if positive else -n
             consumed_q += n
     if (consumed_t != int(block[target + "End"]) - int(block[target + "Start"])
             or consumed_q != int(block[query + "End"]) - int(block[query + "Start"])):
         raise ValueError("CIGAR consumption does not match PAF endpoints")
+    if not runs:
+        raise ValueError("CIGAR has no paired positions")
+    # Minimap2 may omit ambiguous bases from PAF column 11 but keep
+    # them in cg. A generic M can be a match or mismatch, X is never a
+    # match, and nn can account for ambiguous positions within an = run.
+    counts = [tag[5:] for tag in paf_tags if tag.startswith("nn:i:")]
+    if len(counts) > 1 or (counts and not (counts[0].isascii() and counts[0].isdecimal())):
+        raise ValueError("Invalid nn tag for CIGAR column count")
+    ambiguous = int(counts[0]) if counts else 0
+    reported = int(block.get("alnLen", columns))
+    if ambiguous > columns or columns - reported not in (0, ambiguous):
+        raise ValueError("CIGAR column count does not match PAF alignment length")
+    if paf_nmatch is not None and not max(0, equal - ambiguous) <= paf_nmatch <= equal + unspecified:
+        raise ValueError("PAF nmatch contradicts the CIGAR match and mismatch operations")
     return tuple(runs)
 
 
@@ -122,6 +171,9 @@ def _proxy_weight(b):
 def _exclusive_span_owners(events):
     owners = set()
     for points in events.values():
+        if len(points) == 2 and points[0][2] == points[1][2] and points[0][0] < points[1][0]:
+            owners.add(points[0][2])
+            continue
         active = Counter()
         previous = None
         for position, change, identity in sorted(points):
@@ -169,6 +221,18 @@ def cross_direction_intersections(groups):
                 target[1].append((offset, offset - 2 * (end - 1), offset - 2 * start))
     total = 0
     for plus, minus in strata.values():
+        if not plus or not minus:
+            continue
+        # Restrict the sweep to the bounding box of the sparser direction.
+        # These inequalities are necessary, not sufficient, for intersection.
+        if len(minus) < len(plus):
+            lo = min(x for _,x,_ in minus)
+            hi = max(x for _,_,x in minus)
+            bottom = min(b for b,_,_ in minus)
+            top = max(b for b,_,_ in minus)
+            plus = [s for s in plus if lo <= s[0] <= hi and s[2] >= bottom and s[1] <= top]
+            if not plus:
+                continue
         positions = sorted({a for a, _, _ in plus})
         tree = [0] * (len(positions) + 1)
         def update(index, delta):
@@ -262,14 +326,16 @@ def _merge_add(spans, start, end):
 def deduplicate(blocks):
     """Remove zero coordinate marginal records only if projections add nothing.
 
-    Descending paired support then identity/MAPQ and stable ID resolves ties.
+    Rank by paired support and quality, then primary, unlabelled, secondary.
+    Only content breaks remaining ties. Input IDs are for provenance only.
     One-to-many loci and novel short intervals cannot be called duplicates here.
     """
     groups, projections, proxies = defaultdict(list), defaultdict(list), set()
     kept, removed = [], []
     order = sorted(blocks, key=lambda b: (
         -sum(z - a for _, _, a, z in (cigar_segments(b) or ())),
-        -_proxy_weight(b), -float(b.get("identity", 0)), -mapq_rank(b.get("mapq")), _fingerprint(b), b["alignmentId"]))
+        -_proxy_weight(b), -float(b.get("identity", 0)), -mapq_rank(b.get("mapq")),
+        placement_priority(b), _fingerprint(b)))
     for b in order:
         runs = cigar_segments(b)
         marginal = 0
@@ -287,10 +353,10 @@ def deduplicate(blocks):
             removed.append(dict(b, reason="zero_coordinate_and_projection_marginal"))
         else:
             kept.append(b)
-    return sorted(kept, key=lambda b: b["alignmentId"]), removed
+    return kept, removed
 
 
-def partner_selection(blocks, support=DEFAULT_PAIR_SUPPORT):
+def partner_selection(blocks, support=DEFAULT_PAIR_SUPPORT, *, measure=information_metrics):
     """Soft support selection: retain relative support OR exclusive projection.
 
     No partner-count cap. Ambiguous strong alternatives remain uncertain. Exact
@@ -299,7 +365,7 @@ def partner_selection(blocks, support=DEFAULT_PAIR_SUPPORT):
     by_pair = defaultdict(list)
     for b in blocks:
         by_pair[pair_key(b)].append(b)
-    metrics = {key: information_metrics(vals) for key, vals in by_pair.items()}
+    metrics = {key: measure(vals) for key, vals in by_pair.items()}
     maxima = defaultdict(lambda: [0, 0])
     names = ("exact_union_bp", "approximate_union_bp")
     for key, values in metrics.items():
@@ -345,26 +411,52 @@ def partner_selection(blocks, support=DEFAULT_PAIR_SUPPORT):
                                                       if pair_key(b) not in keep], report
 
 
-def _retention(blocks, baseline, protected):
+def _annotate_partner_report(before, report, drops, support, *, fallback=False):
+    """Add descriptive count ranks only after selection. Soft support has no rank cap."""
+    def rank_input(b):
+        p, u, l = pair_key(b)
+        return dict(pair=p, upper=u, lower=l, upperGenome=b.get("upperGenome", ""),
+                    lowerGenome=b.get("lowerGenome", ""), alnLen=b["alnLen"])
+
+    stats = _rank_chr_partner_pairs(map(rank_input, before))
+    for row in report:
+        row.update(stats[pair_key(row)], max_partners_per_chr=0, asa_pair_support=support,
+                   partner_cap_mode="constraint_fallback" if fallback else "soft_support")
+        if fallback:
+            row.update(status="kept", reason="constraint_fallback")
+    if drops:
+        indices = {b["alignmentId"]: i for i, b in enumerate(before)}
+        for b in drops:
+            stat = stats[pair_key(b)]
+            b.update(source_block_index_after_filters=indices[b["alignmentId"]],
+                     upper_block_rank=stat["upper_block_rank"], lower_block_rank=stat["lower_block_rank"],
+                     chr_pair_block_count=stat["block_count"], chr_pair_aln_sum=stat["aln_sum"])
+
+
+def _retention(blocks, baseline, protected, *, measure=information_metrics):
     ratios = {}
     projections, reference = _projections(blocks), _projections(baseline)
     for key, total in reference.items():
         if total:
             ratios[f"chr:{key!r}"] = projections.get(key, 0) / total
-    current, full = information_metrics(blocks), information_metrics(baseline)
+
+    def by_pair(rows):
+        groups = defaultdict(list)
+        for b in rows:
+            groups[pair_key(b)].append(b)
+        return {key: measure(group) for key, group in groups.items()}
+
+    # Pair and chromosome IDs are part of both union keys. Their disjoint
+    # totals therefore also give the global denominators exactly.
+    current, full = by_pair(blocks), by_pair(baseline)
     for name in ("exact_union_bp", "approximate_union_bp"):
-        if full[name]:
-            ratios[name] = current[name] / full[name]
-    by_pair, baseline_pair = defaultdict(list), defaultdict(list)
-    for b in blocks:
-        by_pair[pair_key(b)].append(b)
-    for b in baseline:
-        baseline_pair[pair_key(b)].append(b)
-    for key in protected:
-        b, c = information_metrics(baseline_pair[key]), information_metrics(by_pair[key])
-        for name in ("exact_union_bp", "approximate_union_bp"):
-            if b[name]:
-                ratios[f"pair:{key!r}:{name}"] = c[name] / b[name]
+        total = sum(m[name] for m in full.values())
+        if total:
+            ratios[name] = sum(m[name] for m in current.values()) / total
+        for key in sorted(protected):
+            denominator = full.get(key, {}).get(name, 0)
+            if denominator:
+                ratios[f"pair:{key!r}:{name}"] = current.get(key, {}).get(name, 0) / denominator
     return min(ratios.values(), default=1.0), ratios
 
 
@@ -379,6 +471,11 @@ def _threshold_grid(blocks):
                    min_pair_aln=0, min_pair_blocks=0, max_bottom_per_top=0)
 
 
+def _trusted_local_row(b):
+    return (float(b.get("identity", 0) or 0) >= .95 and mapq_rank(b.get("mapq")) >= 20
+            and b.get("pafType") not in {"S", "i"} and bool(cigar_segments(b)))
+
+
 def _local_protection_ids(blocks):
     """Trusted exact rows with paired marginal and a noncompeting endpoint.
 
@@ -386,14 +483,7 @@ def _local_protection_ids(blocks):
     probabilities. Competition is measured among trusted rows only, so a weak
     alternative cannot veto a stronger row. Runs retain direction and offset.
     """
-    trusted = []
-    for b in blocks:
-        if (float(b.get("identity", 0) or 0) < 0.95 or mapq_rank(b.get("mapq")) < 20
-                or str(b.get("pafType", "")).upper() == "S"):
-            continue
-        runs = cigar_segments(b)
-        if runs:
-            trusted.append((b, runs))
+    trusted = [(b, cigar_segments(b)) for b in blocks if _trusted_local_row(b)]
 
     # Exact paired marginal ownership. Each interval is visited only at its
     # endpoints; an ID owns a run slice when it is the only trusted owner.
@@ -430,6 +520,197 @@ def _stage(before, after, stage, *, score=None, score_before=None, reason="filte
                 parameters=parameters or {}, seed=seed, before=len(before), after=len(after))
 
 
+def _guided_equivalents(blocks):
+    """One vote per equivalent placement. Never subtract overlapping segments.
+
+    With no exact geometry, collapse only equal endpoint/quality/length
+    evidence. An invalid CIGAR is distinguished by its original digest.
+    """
+    winners = {}
+    for b in blocks:
+        runs = cigar_segments(b)
+        geometry = (("exact", tuple(sorted(runs))) if runs else
+                    ("proxy", b.get("asaGeometry"), b.get("invalidCigarDigest"),
+                     b.get("alnLen"), b.get("identity"), b.get("mapq")))
+        key = _proxy_key(b), geometry
+        rank = (-float(b.get("identity", 0)), -mapq_rank(b.get("mapq")),
+                placement_priority(b), _fingerprint(b))
+        if key not in winners or rank < winners[key][0]:
+            winners[key] = rank, b
+    return [b for _, b in sorted(winners.values(), key=lambda item: item[0])]
+
+
+def _resolve_local_evidence(admitted, canonical, trace, seed, *, restore_subsumed=False):
+    """Resolve trusted ownership separately from the quality-ranked first vote.
+
+    A higher-scoring secondary may have won the original geometric comparison.
+    An admitted trusted row with identical directed runs and endpoints can
+    represent that placement if it independently earns local protection. Never
+    copy quality, status or coordinates between records. Keep the original vote
+    for all other classes, including endpoint proxies and contested positions.
+    """
+    def key(row):
+        return _proxy_key(row), tuple(sorted(cigar_segments(row)))
+
+    # Constrained deduplication may have removed an entire short placement
+    # covered by a longer, weaker row. Include every *trusted* class in the
+    # ownership test. A nested strong hit cannot bypass a stronger competitor.
+    unresolved = {key(b): b for b in canonical if cigar_segments(b) and not _trusted_local_row(b)}
+    restore_subsumed = restore_subsumed and len(canonical) < len(admitted)
+    if not unresolved and not restore_subsumed:
+        return canonical, _local_protection_ids(canonical)
+    represented = {key(b) for b in canonical if _trusted_local_row(b)} if restore_subsumed else set()
+    alternatives, subsumed = {}, {}
+    for b in admitted:
+        if not _trusted_local_row(b):
+            continue
+        geometry = key(b)
+        if geometry in represented:
+            continue
+        winner = unresolved.get(geometry)
+        if winner is None and not restore_subsumed:
+            continue
+        group, ident = (subsumed, geometry) if winner is None else (alternatives, winner["alignmentId"])
+        rank = (-float(b["identity"]), -mapq_rank(b["mapq"]), placement_priority(b), _fingerprint(b))
+        if ident not in group or rank < group[ident][0]:
+            group[ident] = rank, b
+    if not alternatives and not subsumed:
+        return canonical, _local_protection_ids(canonical)
+
+    trial = [alternatives[b["alignmentId"]][1] if b["alignmentId"] in alternatives else b
+             for b in canonical]
+    omitted = [b for _, b in sorted(subsumed.values(), key=lambda x: x[0])]
+    trusted = _local_protection_ids(trial + omitted)
+    resolved = [b if b["alignmentId"] in trusted else orig for orig,b in zip(canonical,trial)]
+    changes = {old["alignmentId"]: new["alignmentId"] for old,new in zip(canonical,resolved)
+               if old["alignmentId"] != new["alignmentId"]}
+    restored = [b for b in omitted if b["alignmentId"] in trusted]
+    resolved.extend(restored)
+    stage = _stage(canonical, resolved, "local_evidence_representatives", seed=seed,
+                   reason="equivalent_trusted_row_with_independent_support")
+    restored_ids = sorted(b["alignmentId"] for b in restored)
+    stage.update(replaced_by=changes, added_alignment_ids=sorted(list(changes.values()) + restored_ids),
+                 considered_classes=len(alternatives), subsumed_classes=len(omitted),
+                 restored_subsumed_alignment_ids=restored_ids)
+    trace.append(stage)
+    return resolved, trusted
+
+
+def _guided_result(canonical, args, seed, trace, candidates, method):
+    # Keep the annealing trajectory independent of final local exceptions.
+    # Compute ownership on the complete admitted, equivalent-collapsed input.
+    search, params, history, search_score, _, _, _, ordinary = autotune._guided_search(
+        canonical, args, seed=seed, canonical_ids=True, search=method)
+    selected = {b["alignmentId"] for b in search}
+    ordinary_ids = {b["alignmentId"] for b in ordinary}
+    eligible = ordinary_ids | candidates
+    before = [b for b in canonical if b["alignmentId"] in eligible]
+    ranked, dropped, report = prune_chr_partners_by_block_count(
+        before, params["max_partners_per_chr"], params["partner_cap_mode"])
+    excluded = {b["alignmentId"] for b in dropped} & candidates
+    protected = candidates - excluded
+    # Reassess noise after partner voting. Only protected rows receive exceptions.
+    kept, noise, info = autotune._score_blocks_after_noise_filter(
+        ranked, params["dominant_chr_pair_keys"], params, enabled=params["auto_noise_filter"],
+        continuity_gap_bp=params["auto_noise_continuity_gap"],
+        borderline_ratio=params["auto_noise_borderline_ratio"],
+        never_filter_to_zero=params["auto_noise_never_filter_to_zero"], protected_ids=protected)
+    output = {b["alignmentId"] for b in kept}
+    if not protected <= output:
+        raise RuntimeError("Guided local protection lost a partner-admitted alignment")
+    mode = getattr(args, "guided_local_recovery", "off")
+    baseline = kept
+    if mode != "off":
+        from .local_recovery import recover
+        additions, recovery = recover(canonical, baseline, params, protected, mode)
+        kept = baseline + additions
+        params["local_recovery"] = recovery
+    metrics = autotune.evaluate_final_metrics(
+        kept, canonical, params, dominant_chr_pair_keys=params["dominant_chr_pair_keys"],
+        target_chr_fill=params["target_chr_fill"], min_coverage=getattr(args, "auto_min_coverage", .65),
+        target_blocks=params["target_blocks"], noise_ratio=noise)
+    score = metrics["absolute_score"]
+    thresholds = {k: params[k] for k in ("min_block", "min_identity", "min_mapq", "min_pair_aln", "min_pair_blocks")}
+    policy = dict(rule="trusted_exact_positive_paired_marginal_plus_exclusive_endpoint",
+                  identity_min=.95, mapq_min=20, excluded_paf_types=["S", "i"],
+                  candidate_count=len(candidates), candidate_alignment_ids=sorted(candidates),
+                  excluded_by_partner_cap=sorted(excluded), excluded_partner_count=len(excluded),
+                  protected_count=len(protected), protected_alignment_ids=sorted(protected),
+                  restored_from_search=sorted(protected - selected),
+                  adaptive_filter_exceptions=sorted(protected - ordinary_ids),
+                  scope="after_partner_cap_before_explicit_cleanup_and_drawing")
+    trace.extend([
+        _stage(canonical, before, "selected_thresholds_with_local_exceptions",
+               parameters=thresholds, seed=seed, reason="adaptive_threshold_or_pair_filter"),
+        _stage(before, ranked, "partner_cap", seed=seed, reason="partner_rank_above_limit"),
+        _stage(ranked, baseline, "guided_noise_cleanup", seed=seed, score=score if mode=="off" else None, reason="non_dominant_noise")])
+    if mode != "off":
+        stage = _stage(baseline, kept, "guided_local_recovery", seed=seed, score=score)
+        stage.update(added_alignment_ids=recovery["added_alignment_ids"], parameters={"mode": mode})
+        trace.append(stage)
+    params.update(metrics)
+    params.update(local_protection=policy, final_metrics=metrics, noise_ratio=noise,
+                  selection_policy="historical_best_then_local_exceptions_with_partner_cap",
+                  search_selected_alignment_ids=sorted(selected), search_selected_score=search_score)
+    history[-1].update(metrics, score=score, blocks=len(kept), noise_ratio=noise,
+                       blocks_before_partner_prune=len(before), dropped_by_partner_cap=len(dropped),
+                       noise_filter_status=info["status"], selected=1, asa_method=method,
+                       local_protection=dict(status="post_partner_cap", protected_count=len(protected),
+                                             missing_count=len(excluded)))
+    return kept, params, history, score, metrics["coverage"], dropped, report, before
+
+
+def _direct_filter(method, args, raw, source, admission, trace, seed):
+    canonical = kept = raw
+    locked = set()
+    params = dict(min_block=admission["min_block"] or 0, min_identity=0., min_mapq=0,
+                  min_pair_aln=0, min_pair_blocks=0, max_bottom_per_top=0,
+                  max_partners_per_chr=0, partner_cap_mode="disabled", seed=seed)
+    if method in BUDGET_METHODS:
+        from .ml_filter import select
+        canonical = _guided_equivalents(raw)
+        trace.append(_stage(raw, canonical, "equivalent_placements", seed=seed,
+                            reason="same_direction_and_equivalent_geometry"))
+        canonical, local = _resolve_local_evidence(raw, canonical, trace, seed)
+        kept, locked, audit = select(raw, canonical, local, getattr(args, "min_reduction", .2),
+                                     getattr(args, "protection", "balanced"), cluster=method == "ml")
+        params[method.replace("-", "_")] = audit
+        params.update(minimum_retention=audit["minimum_retention"],
+                      fallback_to_input=audit["fallback_to_input"])
+        stage = _stage(canonical, kept, method + "_evidence_budget", seed=seed, reason=method + "_budget")
+        stage["added_alignment_ids"] = sorted({b["alignmentId"] for b in kept}
+                                              - {b["alignmentId"] for b in canonical})
+        trace.append(stage)
+    else:
+        trace.append(_stage(raw, kept, "pass_through", seed=seed))
+    metrics = autotune.evaluate_final_metrics(kept, raw, params)
+    score = metrics["coverage"]
+    params.update(metrics)
+    params.update(score_kind="matched_axis_fraction", absolute_score=score,
+                  asa_method=method, admission=admission, alignment_trace=trace,
+                  admission_status=admission["status"], retention_defined=bool(raw),
+                  information_metrics=information_metrics(kept), canonical_blocks=len(canonical),
+                  local_protection=dict(rule=method + "_evidence_locks" if method in BUDGET_METHODS else "none",
+                                        protected_count=len(locked), protected_alignment_ids=sorted(locked)))
+    row = {k:v for k,v in params.items() if isinstance(v, (int, float, str))}
+    row.update(round=0, stage=method, score=score, blocks=len(kept), accepted=1, selected=1,
+               raw_blocks=len(source), admitted_blocks=len(raw), noise_filter_status="disabled")
+    if method in BUDGET_METHODS:
+        if method == "ml":
+            row.update(stop_reason=audit["stop_reason"], ml_reduction=audit["reduction"],
+                   ml_target_met=audit["target_met"], ml_target=audit["min_reduction"])
+        row.update(stop_reason=audit["stop_reason"], reduction=audit["reduction"],
+                   reduction_target=audit["min_reduction"], reduction_met=audit["target_met"],
+                   protection=audit["protection"], fit_status=audit["model"]["status"],
+                   cluster_fallback=audit.get("cluster_fallback", False),
+                   soft_retention=audit.get("soft_retention", False),
+                   relaxed_deletions=audit.get("relaxed_deletions", 0),
+                   below_95=json.dumps(audit.get("below_95", {}), sort_keys=True),
+                   reduction_locked=audit["locked_count"], skipped_paired=audit["skipped_paired"],
+                   skipped_axis=audit["skipped_axis"])
+    return kept, params, [row], score, score, [], [], kept
+
+
 def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
     """Run the selected ASA method with the shared eight-item return contract.
 
@@ -439,14 +720,17 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
     constrained threshold selection and soft partner selection.
     """
     requested_method = method
-    method = canonical_asa_method(method)
+    if method == "asa":
+        method = SYNTENY_GUIDED
+    elif method not in (*SEARCH_METHODS, *BUDGET_METHODS, "none"):
+        method = canonical_asa_method(method)
     alias_of = method if requested_method != method else None
     args = args or SimpleNamespace()
     seed = getattr(args, "seed", 0) if seed is None else seed
     seed = 0 if seed is None else seed
     source = ensure_alignment_ids(blocks)
     hybrid = method == SYNTENY_CONSTRAINED
-    explicit_min_block = method in RETENTION_METHODS and bool(getattr(args, "asa_min_block_explicit", False))
+    explicit_min_block = bool(getattr(args, "asa_min_block_explicit", False))
     if explicit_min_block:
         floor = max(0, int(getattr(args, "min_block", 0) or 0))
         raw = [b for b in source if int(b.get("alnLen", 0) or 0) >= floor]
@@ -460,17 +744,37 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
     if explicit_min_block:
         trace.append(_stage(source, raw, "explicit_user_min_block_admission", reason="explicit_user_min_block",
                             parameters={"min_block": floor, "source": getattr(args, "asa_min_block_source", "unknown")}, seed=seed))
-    if method in {SYNTENY_GUIDED, "dedup", "partner"}:
+    admission = dict(stage="explicit_user_min_block_admission" if explicit_min_block else "all_parser_admitted_rows",
+                     min_block=floor if explicit_min_block else None, admitted_blocks=len(raw),
+                     status="admitted" if raw else "empty_admission" if source else "empty_input",
+                     retention_defined=bool(raw),
+                     source=getattr(args, "asa_min_block_source", "default") if explicit_min_block else "default")
+    if method in (*BUDGET_METHODS, "none"):
+        return _direct_filter(method, args, raw, source, admission, trace, seed)
+    if method in SEARCH_METHODS:
+        canonical = _guided_equivalents(raw)
+        trace.append(_stage(raw, canonical, "equivalent_placements", seed=seed,
+                            reason="same_direction_and_equivalent_geometry"))
+        canonical, candidates = _resolve_local_evidence(raw, canonical, trace, seed)
+        result = _guided_result(canonical, args, seed, trace, candidates, method)
+        params, history = result[1:3]
+        params.update(asa_method=method, asa_alias_of=alias_of, admission=admission, alignment_trace=trace,
+                      information_metrics=information_metrics(result[0]), canonical_blocks=len(canonical))
+        params.update(admission_status=admission["status"], retention_defined=bool(raw))
+        history[-1].update(admitted_blocks=len(raw), canonical_blocks=len(canonical))
+        return result
+    if method in {"dedup", "partner"}:
         input_blocks = raw
         if method == "dedup":
             input_blocks, _ = deduplicate(raw)
             trace.append(_stage(raw, input_blocks, "deduplicate", reason="zero_coordinate_and_projection_marginal", seed=seed))
-        result = autotune.auto_tune_paf_filters(input_blocks, args, seed=seed)
+        result = autotune._guided_search(input_blocks, args, seed=seed)
         kept, params, history, score, coverage, dropped, report, before = result
         params = dict(params)
         if method == "partner":
             before = apply_filter_params(raw, params)
             kept, dropped, report = partner_selection(before, support)
+            _annotate_partner_report(before, report, dropped, support)
             metrics = autotune.evaluate_final_metrics(kept, raw, params, target_chr_fill=getattr(args, "target_chr_fill", .9))
             params.update(metrics)
             score, coverage = metrics["absolute_score"], metrics["coverage"]
@@ -481,8 +785,8 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
             trace.append(_stage(before, kept, "soft_partner_replacement", score=score, reason="unsupported_partner", seed=seed))
         else:
             trace.append(_stage(input_blocks, kept, "original_search_final", score=score,
-                                reason="original_filter_partner_noise_or_cap", seed=seed))
-        params.update(asa_method=method, asa_alias_of=alias_of, alignment_trace=trace,
+                                reason="original_filter_partner_or_noise", seed=seed))
+        params.update(asa_method=method, asa_alias_of=alias_of, admission=admission, alignment_trace=trace,
                       information_metrics=information_metrics(kept), asa_retention=rho, asa_pair_support=support,
                       trace_granularity="input_dedup_if_enabled_and_original_final_only",
                       original_internal_stage_ids_available=False)
@@ -493,10 +797,22 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
         canonical = raw
     else:
         trace.append(_stage(raw, canonical, "deduplicate", reason="zero_coordinate_and_projection_marginal", seed=seed))
-    _, _, pair_report = partner_selection(raw, support)
+    # The grid often selects exactly the same set under different thresholds.
+    # IDs are unique within this call. Never share metrics between inputs.
+    metric_cache = {}
+
+    def measure(rows):
+        key = tuple(b["alignmentId"] for b in rows)
+        if key not in metric_cache:
+            metric_cache[key] = information_metrics(rows)
+        return metric_cache[key]
+
+    _, _, pair_report = partner_selection(raw, support, measure=measure)
     protected = {(r["pair"], r["upper"], r["lower"]) for r in pair_report if r["status"] == "kept"}
     local_enabled = method in RETENTION_METHODS
-    local_protected = _local_protection_ids(canonical) if local_enabled else set()
+    local_protected = set()
+    if local_enabled:
+        canonical, local_protected = _resolve_local_evidence(raw, canonical, trace, seed, restore_subsumed=True)
     dominant = autotune._dominant_alignment_initial_state(raw) if method == "score" else None
     skeleton = autotune._dominant_alignment_initial_state(canonical) if hybrid else None
     skeleton_keys = {tuple(key) for key in skeleton["dominant_chr_pair_keys"]} if skeleton else set()
@@ -504,6 +820,7 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
     history = []
     best = None
     # Fallback is the raw/canonical input; it guarantees a feasible candidate.
+    baseline_chromosomes = collect_matched_chr_ids(raw)
     grid = list(_threshold_grid(canonical))
     if hybrid:
         grid = [dict(p, proposal="all_pairs") for p in grid]
@@ -528,13 +845,13 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
                                              continuity_gap_bp=getattr(args, "final_noise_continuity_gap", 5_000_000),
                                              borderline_ratio=getattr(args, "final_noise_borderline_ratio", 1.25))
         else:
-            candidate, drops, partner_report = partner_selection(before, support)
+            candidate, drops, partner_report = partner_selection(before, support, measure=measure)
         missing_local = (sorted(local_protected - {b["alignmentId"] for b in candidate})
                          if local_enabled else [])
         local_ok = not missing_local
-        before_minimum, _ = _retention(before, raw, protected)
+        before_minimum, _ = _retention(before, raw, protected, measure=measure)
         before_score = (len(canonical) - len(before)) / max(1, len(canonical)) if before_minimum + 1e-12 >= rho else -1.0
-        minimum, ratios = _retention(candidate, raw, protected)
+        minimum, ratios = _retention(candidate, raw, protected, measure=measure)
         feasible = minimum + 1e-12 >= rho and local_ok
         rank = (len(candidate), -minimum, hybrid and parameters["proposal"] != "dominant_skeleton",
                 parameters["min_block"], parameters["min_identity"], parameters["min_mapq"])
@@ -553,6 +870,8 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
                                    reason="original_partner_noise" if method == "score" else "unsupported_partner")]
         history_row = dict(round=index, stage="constraint_grid", **parameters, blocks=len(candidate),
                             scored_blocks=len(candidate), score=score, absolute_score=score, seed=seed,
+                            coverage=len(collect_matched_chr_ids(candidate)) / max(1, len(baseline_chromosomes)),
+                            blocks_before_partner_prune=len(before), dropped_partner_blocks=len(drops),
                             accepted=int(improved), is_best=int(improved), feasible=int(feasible),
                             minimum_retention=minimum, score_kind="feasible_normalized_record_reduction",
                             score_direction="maximize", target_reached=int(feasible),
@@ -580,16 +899,14 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
                             feasible=1, minimum_retention=1.0, target_reached=1,
                             kept_alignment_ids=sorted(b["alignmentId"] for b in canonical)))
     _, kept, parameters, drops, report, before, selected = best
-    minimum, ratios = _retention(kept, raw, protected)
+    minimum, ratios = _retention(kept, raw, protected, measure=measure)
     metrics = autotune.evaluate_final_metrics(kept, raw, parameters, dominant_chr_pair_keys=skeleton_keys if hybrid else None,
                                               target_chr_fill=getattr(args, "target_chr_fill", .9))
     score = (len(canonical) - len(kept)) / max(1, len(canonical))
     params = dict(parameters, **metrics)
     params.update(asa_method=method, asa_alias_of=alias_of,
                   seed=seed, asa_retention=rho, asa_pair_support=support,
-                  admission=dict(stage="explicit_user_min_block_admission" if explicit_min_block else "all_parser_admitted_rows",
-                                 min_block=floor if explicit_min_block else None,
-                                 source=getattr(args, "asa_min_block_source", "default") if explicit_min_block else "default"),
+                  admission=admission, admission_status=admission["status"], retention_defined=bool(raw),
                   minimum_retention=minimum, constraint_ratios=ratios, constraint_feasible=True,
                   score_kind="feasible_normalized_record_reduction", absolute_score=score,
                   selection_policy="min_records_then_max_minimum_retention_then_fixed_threshold_order",
@@ -599,6 +916,39 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
                   max_partners_per_chr=0 if method != "score" else getattr(args, "max_partners_per_chr", 4),
                   partner_cap_mode="soft_support" if method != "score" else getattr(args, "partner_cap_mode", "both"),
                   noise_ratio=0.0, information_metrics=information_metrics(kept))
+    # Report the actual winning input and partner strategy. A fallback bypasses
+    # partner pruning, including proposals that would have dropped weak pairs.
+    if fallback:
+        _, _, report = partner_selection(before, support, measure=measure)
+        params.update(partner_cap_mode="constraint_fallback", max_partners_per_chr=0)
+        history[selected].update(scored_blocks=len(kept), minimum_retention=minimum,
+                                 constraint_ratios=ratios, coverage=metrics["coverage"],
+                                 blocks_before_partner_prune=len(before), dropped_partner_blocks=0,
+                                 score_kind=params["score_kind"], score_direction="maximize")
+        if local_enabled:
+            history[selected]["local_protection"] = dict(
+                status="pass", protected_count=len(local_protected), missing_count=0)
+    if local_enabled or fallback:
+        _annotate_partner_report(before, report, drops, support, fallback=fallback)
+    best_count = None
+    target = int(getattr(args, "target_blocks", 0) or 0)
+    for row in history:
+        is_fallback = row["stage"] == "constraint_fallback"
+        if row["accepted"]:
+            best_count = row["blocks"]
+        row.setdefault("proposal", "canonical_fallback" if is_fallback else "all_pairs")
+        row.update(asa_method=method, asa_retention=rho, asa_pair_support=support,
+                   raw_blocks=len(source), admitted_blocks=len(raw), canonical_blocks=len(canonical),
+                   selected=int(row["round"] == selected), fallback_to_input=int(is_fallback),
+                   partner_cap_mode=("constraint_fallback" if is_fallback else
+                                     "soft_support" if local_enabled else getattr(args, "partner_cap_mode", "both")),
+                   max_partners_per_chr=0 if local_enabled or is_fallback else getattr(args, "max_partners_per_chr", 4),
+                   target_semantics="constraint_feasible_before_drawing", nonempty=int(bool(row["blocks"])),
+                   target_blocks=target, block_target_reached=int(target > 0 and row["blocks"] >= target),
+                   score_comparison_scope="same_admitted_input_and_canonical_baseline",
+                   best_blocks=best_count, best_scored_blocks=best_count)
+    params.update(score_comparison_scope="same_admitted_input_and_canonical_baseline",
+                  block_target_reached=int(target > 0 and len(kept) >= target))
     if hybrid:
         params["dominant_chr_pair_keys"] = skeleton["dominant_chr_pair_keys"]
         params["dominant_chr_pair_records"] = skeleton["dominant_chr_pair_records"]
@@ -607,7 +957,7 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
     if local_enabled:
         params["local_protection"] = dict(
             rule="trusted_exact_positive_paired_marginal_plus_exclusive_endpoint",
-            identity_min=0.95, mapq_min=20, excluded_paf_type="S",
+            identity_min=0.95, mapq_min=20, excluded_paf_types=["S", "i"],
             protected_count=len(local_protected), protected_alignment_ids=sorted(local_protected))
     trace.append(_stage(canonical, before, "selected_thresholds", seed=seed, reason="outside_skeleton_or_below_threshold"
                         if parameters.get("proposal") == "dominant_skeleton" else "below_selected_threshold", parameters=parameters))
@@ -622,8 +972,8 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
                          score_note="Admission/source scope stage; optimizer score is not evaluated here.")
             continue
         after_stage = [by_id[i] for i in stage["kept_alignment_ids"]]
-        before_minimum, _ = _retention(previous, raw, protected)
-        after_minimum, _ = _retention(after_stage, raw, protected)
+        before_minimum, _ = _retention(previous, raw, protected, measure=measure)
+        after_minimum, _ = _retention(after_stage, raw, protected, measure=measure)
         stage["score_before"] = (len(canonical) - len(previous)) / max(1, len(canonical)) if before_minimum + 1e-12 >= rho else -1.0
         stage["score_after"] = (len(canonical) - len(after_stage)) / max(1, len(canonical)) if after_minimum + 1e-12 >= rho else -1.0
         stage["score_change"] = stage["score_after"] - stage["score_before"]

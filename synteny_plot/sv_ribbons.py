@@ -61,14 +61,14 @@ def _gap_indels(blocks, minimum):
 
 
 def _dominant_strand(blocks, axis, start, end):
-    from .sv import _union_bp
+    from .filters import interval_union_length
     intervals = {"+": [], "-": []}
     for block in blocks:
         lo, hi = _span(block, axis)
         lo, hi = max(start, lo), min(end, hi)
         if lo < hi:
             intervals[block["strand"]].append((lo, hi))
-    plus, minus = (_union_bp(spans) for spans in intervals.values())
+    plus, minus = (interval_union_length(spans) for spans in intervals.values())
     return None if plus == minus else "+" if plus > minus else "-"
 
 
@@ -97,20 +97,6 @@ def _paired_projection_matches(event, block):
         p1 = block["lowerEnd"] - (r0 - block["upperStart"])
     overlap = max(0, min(q1, p1) - max(q0, p0))
     return overlap > 0 and 2 * overlap >= (q1 - q0) and 2 * overlap >= (p1 - p0)
-
-
-def _one_sided_inv_links(event, blocks, matching):
-    # A single reported interval has no query placement. Only color an interior
-    # reversal if both surrounding windows independently agree on the background.
-    loc, axis = (event["ref"], "upper") if event["ref"] else (event["qry"], "lower")
-    start, end = loc["start"], loc["end"]
-    width = end - start
-    inside = _dominant_strand(matching, axis, start, end)
-    left = _dominant_strand(blocks, axis, max(0, start-width), start)
-    right = _dominant_strand(blocks, axis, end, end+width)
-    if not inside or not left or left != right or inside == left:
-        return []
-    return [b["alignmentId"] for b in matching if b["strand"] == inside]
 
 
 def _interval_links(event, blocks):
@@ -186,15 +172,7 @@ def associate_ribbons(bundle, blocks, alignment_dir):
             if event[side] and event[side]["chr"] != case[chrom]:
                 raise ValueError(f"SV record chromosome disagrees with its comparison: {event['id']}")
         kind = event["type"]
-        if event["caller"] == "autokys-typed":
-            ids = [per_line[n]["alignmentId"] for n in event["evidence"].get("core_paf_lines") or [] if n in per_line]
-        elif event["caller"] == "autokys" and kind == "INV_LIKE":
-            support = {(tuple(a["upper"]), tuple(a["lower"]), a["strand"], a["mapq"], a["pafType"])
-                       for a in event["evidence"].get("core_anchors", [])}
-            ids = [b["alignmentId"] for b in per_line.values()
-                   if ((b["upper"], *_span(b, "upper")), (b["lower"], *_span(b, "lower")),
-                       b["strand"], b.get("mapq"), b.get("pafType")) in support]
-        elif kind in {"DEL", "INS"}:
+        if kind in {"DEL", "INS"}:
             ids = [i for ref, qry, linked in indels[kind]
                    if _matches(event["ref"], ref) and _matches(event["qry"], qry) for i in linked]
         elif kind == "BND":

@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""A fixed rc21 preset. Forward all work to the ordinary entry point."""
+from pathlib import Path
+import os
+import sys
+
+
+def main():
+    fixed = ["--filter-method", "coverage-greedy", "--min-reduction", "0.20", "--no-block"]
+    selectors = {
+        "--config", "--write-config-template", "--filter-method", "--asa-method",
+        "--min-reduction", "--protection", "--auto-tune-paf", "--no-auto-tune-paf",
+        "-block", "--block", "--no-block", "--block-limit", "--max-blocks", "--block-strategy",
+        "--cap-to-target-blocks", "--no-cap-to-target-blocks", "--target-blocks",
+        "--target-blocks-per-pair",
+    }
+    print("AutoKyS20 preset:", *fixed, "(balanced evidence limits can prevent 20% reduction).",
+          file=sys.stderr)
+    for value in sys.argv[1:]:
+        option = value.split("=", 1)[0]
+        # argparse accepts abbreviated single-dash long options such as -bl.
+        if option in selectors or (option.startswith("-b") and "-block".startswith(option)):
+            sys.exit(f"{option} conflicts with this preset. Use the standard AutoKaryoScope command instead.")
+    base = Path(__file__).resolve().parent
+    sibling = base / "AutoKaryoScope"
+    cmd = [str(sibling)] if sibling.is_file() else [sys.executable, str(base/"AutoKaryoScope.py")]
+    os.execv(cmd[0], cmd + fixed + sys.argv[1:])
+
+
+if __name__ == "__main__":
+    main()

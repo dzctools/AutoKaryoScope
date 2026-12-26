@@ -35,12 +35,49 @@ def _replace(page, old, new):
     return page.replace(old, new, 1)
 
 
+CATALOG_SLOT = r'<script type="application/json" id="(?:catalog|atlasData)">([^<]+)</script>'
+
+
+def render_imported_tracks(page):
+    """Use native hooks for the legacy complex viewer and current region atlas."""
+    if 'id="atlasData"' in page:
+        if 'class:"atlas-import"' in page:
+            return page
+        anchor = '        const c=win.candidate;'
+        drawing = """        const imports=win.importedTracks||[];
+        imports.forEach((track,t)=>{
+          const h=12/imports.length;
+          for(const item of track.items){
+            const a=Math.max(win.start,item.start),b=Math.min(win.end,item.end);
+            if(b<=a)continue;
+            const rect=el("rect",{class:"atlas-import","data-start":item.start,"data-end":item.end,
+              x:scale(a),y:y+1+t*h,width:scale(b)-scale(a),height:h,fill:item.color},null,tile);
+            el("title",{},track.name+" "+range(item.start,item.end)+" "+item.label,rect);
+          }
+        });
+"""
+        page = _replace(page, anchor, drawing + anchor)
+        label = '  else text.push("No supplied candidate interval");'
+        return _replace(page, label, """  else if(!w.importedTracks?.length)text.push("No supplied candidate interval");
+  for(const t of w.importedTracks||[]){
+    text.push(t.name+" ("+t.items.length+")");
+    for(const item of t.items.slice(0,10)) text.push(range(item.start,item.end)+" "+item.label);
+    if(t.items.length>10)text.push("Showing the first 10 imported records in this description.");
+  }""")
+    if 'for(const t of w.importedTracks||[])' in page:
+        return page
+    anchor = '    const known=originalTracks.get(r.k),computed=context.get(r.k);'
+    return _replace(page, anchor, '    for(const t of w.importedTracks||[])tracks.push({...t,row});\n' + anchor)
+
+
 def annotate(bundle, output, sources, repeat_root, coarse, fine, flank):
     overview_path, complex_path = (bundle / f for f in ("dolphin.overview.html", "dolphin.html"))
+    if output.resolve().is_relative_to(bundle.resolve()):
+        raise ValueError("Choose a new output directory outside the source bundle")
     overview, complex_page = (p.read_text(encoding="utf-8") for p in (overview_path, complex_path))
     genomes, _ = _slot(overview, r"^const GENOMES = (.+);$")
     config, config_span = _slot(overview, r"^const CONFIG = (.+);$")
-    catalog, catalog_span = _slot(complex_page, r'<script type="application/json" id="catalog">([^<]+)</script>')
+    catalog, catalog_span = _slot(complex_page, CATALOG_SLOT)
     if config.get("annotationImport"):
         raise ValueError("Use the original bundle and list all desired sources in one command")
     config["annotationImport"] = True
@@ -148,8 +185,9 @@ def annotate(bundle, output, sources, repeat_root, coarse, fine, flank):
     overview = _replace(overview,'    dot.setAttribute("data-region-id", region.id);',
                         '    dot.setAttribute("data-region-id", region.id);\n'
                         '    if (region.markerColor) dot.setAttribute("fill", region.markerColor);')
-    overview = _replace(overview,'{s:GENOMES[region.row].label,c:region.chr}',
-                        '{s:GENOMES[region.row].label,c:region.chr,...(region.windowStart == null ? {} : {w:region.windowStart})}')
+    if "{s:GENOMES[region.row].label,c:region.chr}" in overview:
+        overview = _replace(overview,'{s:GENOMES[region.row].label,c:region.chr}',
+                            '{s:GENOMES[region.row].label,c:region.chr,...(region.windowStart == null ? {} : {w:region.windowStart})}')
     overview = _replace(overview,'  svg.appendChild(g);\n  return y + 14;','''  for (const source of CEN.importLegend || []) {
     y += 39;
     const dot = cenDot(28, y - 9, 10);
@@ -160,9 +198,7 @@ def annotate(bundle, output, sources, repeat_root, coarse, fine, flank):
   svg.appendChild(g);
   return y + 14;''')
     complex_page = _update(complex_page,catalog_span,catalog)
-    complex_page = _replace(complex_page,'    const known=originalTracks.get(r.k),computed=context.get(r.k);',
-        '    for(const t of w.importedTracks||[])tracks.push({...t,row});\n'
-        '    const known=originalTracks.get(r.k),computed=context.get(r.k);')
+    complex_page = render_imported_tracks(complex_page)
     output.mkdir(parents=True,exist_ok=False)
     for p in bundle.iterdir():
         if p.is_file() and p.suffix in (".tsv", ".html") and p not in (overview_path,complex_path):

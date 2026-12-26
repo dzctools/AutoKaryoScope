@@ -85,8 +85,67 @@ def adjacent_pair_coverage(blocks, n_genomes):
 def clone_args_with_target(args, target_blocks):
     """Clone argparse Namespace but replace target_blocks for per-pair tuning."""
     d = vars(args).copy()
-    d["target_blocks"] = max(1, int(target_blocks))
+    d["target_blocks"] = max(0, int(target_blocks))
     return argparse.Namespace(**d)
+
+
+def placement_priority(block):
+    """Resolve quality ties without treating unlabelled hits as secondary."""
+    kind = block.get("pafType")
+    return 0 if kind in {"P", "I"} else 2 if kind in {"S", "i"} else 1
+
+
+def block_tiebreak(block):
+    """Stable placement key independent of the PAF line number."""
+    return (placement_priority(block), block.get("pair", 0),
+            block.get("upper", ""), block.get("upperStart", 0), block.get("upperEnd", 0),
+            block.get("lower", ""), block.get("lowerStart", 0), block.get("lowerEnd", 0),
+            block.get("strand", ""), str(block.get("pafType", "")),
+            block.get("asaGeometry", ""), block.get("_asa_segments", ()),
+            block.get("cigar", ""), block.get("cg", ""))
+
+
+def drawing_rank(block):
+    return (-block["alnLen"], -float(block.get("identity", 0) or 0),
+            -mapq_rank(block.get("mapq")), block_tiebreak(block))
+
+
+def apply_drawing_caps(blocks, args, n_genomes, *, protected_ids=()):
+    """Apply independent hard limits after filtering, including constrained ASA.
+
+    ASA search and preset selection are complete before limits apply.
+    Zero targets disable that particular limit and never imply a one-block cap.
+    """
+    strategy = getattr(args, "block_strategy", "length")
+    if strategy not in ("length", "coverage"):
+        raise ValueError("Unknown block strategy: " + str(strategy))
+    pair_limit = args.block_limit if args.block else 0
+    total_limit = 0
+    if args.auto_tune_paf and args.cap_to_target_blocks:
+        target = args.target_blocks_per_pair
+        if target > 0 and (not pair_limit or target < pair_limit):
+            pair_limit = target
+        total_limit = args.target_blocks
+    if strategy == "coverage":
+        from .display_budget import select_blocks
+        protected = set(protected_ids)
+        grouped = defaultdict(list)
+        for b in blocks:
+            grouped[int(b["pair"])].append(b)
+        if pair_limit and any(len(rows) > pair_limit for rows in grouped.values()):
+            grouped = {p: select_blocks(rows, pair_limit, protected_ids=protected)
+                       for p, rows in grouped.items()}
+            blocks = [b for p in sorted(grouped) for b in grouped[p]]
+        if total_limit and len(blocks) > total_limit:
+            quotas = _balanced_quotas(grouped, total_limit)
+            blocks = [b for p in sorted(quotas)
+                      for b in select_blocks(grouped[p], quotas[p], protected_ids=protected)]
+        return select_blocks(blocks, args.max_blocks, protected_ids=protected, ensure_pairs=True)
+    if pair_limit:
+        blocks = limit_blocks_per_adjacent_pair(blocks, pair_limit)
+    if total_limit:
+        blocks = limit_blocks_balanced_by_pair(blocks, total_limit, n_genomes)
+    return limit_blocks(blocks, args.max_blocks)
 
 
 def limit_blocks_per_adjacent_pair(blocks, max_blocks_per_pair):
@@ -97,11 +156,13 @@ def limit_blocks_per_adjacent_pair(blocks, max_blocks_per_pair):
     grouped = defaultdict(list)
     for b in blocks:
         grouped[int(b["pair"])].append(b)
+    if all(len(vals) <= max_blocks_per_pair for vals in grouped.values()):
+        return blocks
     out = []
     for pair in sorted(grouped):
         vals = grouped[pair]
         if len(vals) > max_blocks_per_pair:
-            vals = sorted(vals, key=lambda x: x["alnLen"], reverse=True)[:max_blocks_per_pair]
+            vals = sorted(vals, key=drawing_rank)[:max_blocks_per_pair]
         out.extend(vals)
     return out
 
@@ -120,34 +181,28 @@ def limit_blocks_balanced_by_pair(blocks, max_total, n_genomes):
     grouped = defaultdict(list)
     for b in blocks:
         grouped[int(b["pair"])].append(b)
-    grouped = {p: sorted(v, key=lambda x: x["alnLen"], reverse=True) for p, v in grouped.items() if v}
+    grouped = {p: sorted(v, key=drawing_rank) for p, v in grouped.items() if v}
     if not grouped:
         return []
 
-    active = sorted(grouped)
-    if max_total < len(active):
-        # Degenerate case: target smaller than number of pair rows. Keep one longest block per earliest rows.
-        out = []
-        for p in active[:max_total]:
-            out.append(grouped[p][0])
-        return out
+    quota = _balanced_quotas(grouped, max_total)
+    return [b for p in sorted(quota) for b in grouped[p][:quota[p]]]
 
-    quota = {p: 1 for p in active}
-    remaining = max_total - len(active)
 
-    while remaining > 0:
-        candidates = [p for p in active if quota[p] < len(grouped[p])]
-        if not candidates:
-            break
-        # Give the next slot to the pair that still has the most remaining candidate blocks.
-        p = max(candidates, key=lambda k: (len(grouped[k]) - quota[k], len(grouped[k]), -k))
+def _balanced_quotas(grouped, maximum):
+    """rc19 target semantics, with a heap instead of scanning all pairs per slot."""
+    import heapq
+    quota = {p: 1 for p in sorted(grouped)[:maximum]}
+    remaining = maximum - len(quota)
+    queue = [(1-len(grouped[p]), -len(grouped[p]), p) for p in quota if len(grouped[p]) > 1]
+    heapq.heapify(queue)
+    while remaining and queue:
+        room, size, p = heapq.heappop(queue)
         quota[p] += 1
         remaining -= 1
-
-    out = []
-    for p in active:
-        out.extend(grouped[p][:quota[p]])
-    return out
+        if room < -1:
+            heapq.heappush(queue, (room + 1, size, p))
+    return quota
 
 
 def count_chr_pair_blocks(blocks):
@@ -211,7 +266,7 @@ def filter_final_chr_pair_noise_by_count(blocks,
 
     for group in by_upper.values():
         upper_partner_count = len(group)
-        group.sort(key=lambda z: (z[1], z[2]), reverse=True)
+        group.sort(key=lambda z: (-z[1], -z[2], z[0]))
         max_count = max(1, group[0][1])
         for rank, (key, cnt, _aln) in enumerate(group, start=1):
             stat[key]["upper_block_rank"] = rank
@@ -221,7 +276,7 @@ def filter_final_chr_pair_noise_by_count(blocks,
 
     for group in by_lower.values():
         lower_partner_count = len(group)
-        group.sort(key=lambda z: (z[1], z[2]), reverse=True)
+        group.sort(key=lambda z: (-z[1], -z[2], z[0]))
         max_count = max(1, group[0][1])
         for rank, (key, cnt, _aln) in enumerate(group, start=1):
             stat[key]["lower_block_rank"] = rank
@@ -311,17 +366,17 @@ def _is_non_continuous_chr_pair(blocks, continuity_gap_bp):
         key=lambda b: (
             int(b.get("upperStart", 0) or 0),
             int(b.get("lowerStart", 0) or 0),
+            block_tiebreak(b),
         ),
     )
-    continuous_links = 0
     for prev, cur in zip(vals, vals[1:]):
         upper_gap = max(0, int(cur.get("upperStart", 0) or 0) - int(prev.get("upperEnd", 0) or 0))
         lower_gap_forward = abs(int(cur.get("lowerStart", 0) or 0) - int(prev.get("lowerEnd", 0) or 0))
         lower_gap_reverse = abs(int(cur.get("lowerEnd", 0) or 0) - int(prev.get("lowerStart", 0) or 0))
         lower_gap = min(lower_gap_forward, lower_gap_reverse)
         if upper_gap <= continuity_gap_bp and lower_gap <= continuity_gap_bp:
-            continuous_links += 1
-    return continuous_links == 0
+            return False
+    return True
 
 
 def filter_non_dominant_noise_by_dominant_pairs(blocks,
@@ -329,9 +384,10 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
                                                 pair_params=None,
                                                 continuity_gap_bp=5_000_000,
                                                 borderline_ratio=1.25,
-                                                never_filter_to_zero=True):
+                                                never_filter_to_zero=True,
+                                                protected_ids=(), recovered_ids=()):
     """
-    Final drawing-only noise cleanup using initialization-time dominant pairs.
+    Noise cleanup using initialization-time dominant pairs.
 
     A chromosome-pair is protected if it was selected as a dominant relationship
     during initialization. Non-dominant single-block pairs are removed directly.
@@ -411,7 +467,13 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
 
         status = "kept"
         if reasons and reasons[0].startswith("drop_"):
-            status = "dropped"
+            rescued = sum(b.get("alignmentId") in protected_ids for b in vals)
+            extra = sum(b.get("alignmentId") in recovered_ids for b in vals) if recovered_ids else 0
+            status = "dropped" if not (rescued + extra) else "kept" if rescued + extra == len(vals) else "partial"
+            if extra:
+                reasons.append(f"local_recovery={extra}/{len(vals)}")
+            if rescued:
+                reasons.append(f"local_protection={rescued}/{len(vals)}")
         else:
             keep.add(key)
 
@@ -440,7 +502,8 @@ def filter_non_dominant_noise_by_dominant_pairs(blocks,
             "reason": ";".join(reasons),
         })
 
-    kept_blocks = [b for b in blocks if (int(b["pair"]), b["upper"], b["lower"]) in keep]
+    kept_blocks = [b for b in blocks if (int(b["pair"]), b["upper"], b["lower"]) in keep
+                   or b.get("alignmentId") in protected_ids or b.get("alignmentId") in recovered_ids]
     dropped_count = sum(1 for x in report if x["status"] == "dropped")
 
     if not kept_blocks and never_filter_to_zero:
@@ -571,7 +634,7 @@ def filter_dominant_chr_pairs_by_fill_with_rescue(blocks,
         if key in dominant_keys:
             candidates_by_key[key].append(b)
     for vals in candidates_by_key.values():
-        vals.sort(key=lambda b: (int(b.get("alnLen", 0) or 0), float(b.get("identity", 0) or 0)), reverse=True)
+        vals.sort(key=drawing_rank)
 
     report = []
     keep_keys = set()
@@ -664,7 +727,7 @@ def add_chr_pair_dominance_metrics(stat):
         by_lower[(x["pair"], x["lower"])].append((key, x["aln_sum"], x["block_count"]))
 
     for group in by_upper.values():
-        group.sort(key=lambda z: (z[1], z[2]), reverse=True)
+        group.sort(key=lambda z: (-z[1], -z[2], z[0]))
         max_aln = max(1, group[0][1])
         max_count = max(1, group[0][2])
         for rank, (key, aln, cnt) in enumerate(group, start=1):
@@ -673,7 +736,7 @@ def add_chr_pair_dominance_metrics(stat):
             stat[key]["upper_count_ratio"] = cnt / max_count
 
     for group in by_lower.values():
-        group.sort(key=lambda z: (z[1], z[2]), reverse=True)
+        group.sort(key=lambda z: (-z[1], -z[2], z[0]))
         max_aln = max(1, group[0][1])
         max_count = max(1, group[0][2])
         for rank, (key, aln, cnt) in enumerate(group, start=1):
@@ -705,7 +768,7 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
     Remove tiny off-target chromosome-pair links using relative dominance, not a hard absolute cutoff.
 
     Keep a chr-pair if:
-      1. it is within the top N partners for both chromosomes, and
+      1. it is within the top N partners for both chromosomes (zero disables ranking), and
       2. its aligned length is at least weak_pair_ratio of the dominant partner
          from both the upper and lower chromosome perspectives, and
       3. it has at least min_pair_blocks blocks.
@@ -716,7 +779,7 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
         return blocks, [], {"status": "empty_input", "kept_pairs": 0, "dropped_pairs": 0}
 
     weak_pair_ratio = max(0.0, float(weak_pair_ratio))
-    max_partners_per_chr = max(1, int(max_partners_per_chr))
+    max_partners_per_chr = max(0, int(max_partners_per_chr))
     min_pair_blocks = max(1, int(min_pair_blocks))
 
     stat = summarize_chr_pair_dominance(blocks)
@@ -727,9 +790,9 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
         reasons = []
         if x["block_count"] < min_pair_blocks:
             reasons.append(f"block_count<{min_pair_blocks}")
-        if x["upper_rank"] > max_partners_per_chr:
+        if max_partners_per_chr and x["upper_rank"] > max_partners_per_chr:
             reasons.append(f"upper_rank>{max_partners_per_chr}")
-        if x["lower_rank"] > max_partners_per_chr:
+        if max_partners_per_chr and x["lower_rank"] > max_partners_per_chr:
             reasons.append(f"lower_rank>{max_partners_per_chr}")
         if x["upper_ratio"] < weak_pair_ratio:
             reasons.append(f"upper_ratio<{weak_pair_ratio}")
@@ -829,7 +892,7 @@ def keep_top_blocks_by_max_bottom(blocks, max_bottom_per_top):
 
     allowed = set()
     for key, lower_map in per_pair_upper.items():
-        ranked = sorted(lower_map.items(), key=lambda x: x[1], reverse=True)
+        ranked = sorted(lower_map.items(), key=lambda x: (-x[1], x[0]))
         for lower, total in ranked[:max_bottom_per_top]:
             allowed.add((key[0], key[1], lower))
 
@@ -839,7 +902,7 @@ def keep_top_blocks_by_max_bottom(blocks, max_bottom_per_top):
 def limit_blocks(blocks, max_blocks):
     if max_blocks <= 0 or len(blocks) <= max_blocks:
         return blocks
-    return sorted(blocks, key=lambda b: b["alnLen"], reverse=True)[:max_blocks]
+    return sorted(blocks, key=drawing_rank)[:max_blocks]
 
 
 def _rank_chr_partner_pairs(blocks):
@@ -857,7 +920,7 @@ def _rank_chr_partner_pairs(blocks):
     for group_key, keys in by_upper.items():
         keys = sorted(
             keys,
-            key=lambda k: (-stat[k]["block_count"], -stat[k]["aln_sum"], natural_key(stat[k]["lower"])),
+            key=lambda k: (-stat[k]["block_count"], -stat[k]["aln_sum"], natural_key(stat[k]["lower"]), k),
         )
         for idx, key in enumerate(keys, start=1):
             upper_rank[key] = idx
@@ -865,7 +928,7 @@ def _rank_chr_partner_pairs(blocks):
     for group_key, keys in by_lower.items():
         keys = sorted(
             keys,
-            key=lambda k: (-stat[k]["block_count"], -stat[k]["aln_sum"], natural_key(stat[k]["upper"])),
+            key=lambda k: (-stat[k]["block_count"], -stat[k]["aln_sum"], natural_key(stat[k]["upper"]), k),
         )
         for idx, key in enumerate(keys, start=1):
             lower_rank[key] = idx

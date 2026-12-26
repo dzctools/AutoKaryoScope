@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""HTML assembly from genomes, blocks, turns, SV events, and display configuration."""
+"""HTML assembly from genomes, blocks, turns, and display configuration."""
 
 import json
 import re
@@ -21,18 +21,14 @@ def build_html(genomes, blocks, init_turns,
                min_line_width,
                max_line_width,
                wide_ribbon_threshold=300,
-               sv_events=None,
                colors=None,
                dominant_chr_pair_keys=None,
                centromeres=None,
                feature_tracks=None,
-               show_sv_controls=None,
-               chromosome_order="synteny", show_reverse_paf=False, inversion_links=()):
-    # Imported/legacy or disabled assessments keep native alignment rendering.
-    from .display_policy import project_record, project_block
-    raw_events=[e if isinstance(e,dict) else e.to_dict() for e in (sv_events or [])]
-    # Do not trust stale display fields imported from an earlier payload.
-    blocks=[project_block(b,raw_events) for b in blocks]
+               chromosome_order="synteny", show_reverse_paf=False):
+    # Historical HTML can contain native event annotations. Reuse coordinates only.
+    blocks = [{k:v for k,v in b.items() if not k.startswith(("sv", "assessment", "displayStatus", "displayType"))}
+              for b in blocks]
     all_chr = sorted({r["seq_id"] for g in genomes for r in g["records"]}, key=natural_key)
     datalist = "\n".join(f'<option value="{escape(x)}"></option>' for x in all_chr)
 
@@ -60,21 +56,12 @@ def build_html(genomes, blocks, init_turns,
         "colors": colors or {},
         "chromosomeOrder": chromosome_order,
     }
-    if inversion_links:
-        ids = {e.get("event_id") for e in raw_events if e.get("sv_type") in {"INV", "FRAG_INV"}}
-        config["inversionEvidenceLinks"] = [project_block(b, raw_events) for b in inversion_links
-                                            if ids.intersection(b.get("svEventIds", ()))]
     if show_reverse_paf:
         config["showReversePaf"] = True
     if centromeres is not None:
         config["centromeres"] = centromeres
     if feature_tracks is not None:
         config["featureTracks"] = feature_tracks
-    if show_sv_controls is not None:
-        config["showSvControls"] = bool(show_sv_controls)
-
-    sv_data = [project_record(e) for e in raw_events]
-
     def script_json(value):
         # HTML parses script end tags before JavaScript parses string literals.
         raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -88,7 +75,7 @@ def build_html(genomes, blocks, init_turns,
         "__BLOCKS__": script_json(blocks),
         "__INIT_TURNS__": script_json([sorted(x) for x in init_turns]),
         "__CONFIG__": script_json(config),
-        "__SV_EVENTS__": script_json(sv_data),
+        "__SV_EVENTS__": "[]",
     }
     # Only substitute template slots, never placeholder-like text inside user data.
     return add_chrom_picker(re.sub("|".join(parts), lambda match: parts[match[0]], HTML_TEMPLATE))

@@ -54,11 +54,8 @@ SV_VIEW_CSS = r"""
 .autokys-sv-view .sv-legend {
   display: flex; align-items: center; flex-wrap: wrap; gap: 5px 14px; padding: 3px 8px;
 }
-.autokys-sv-view .sv-legend,
-.autokys-sv-view .sv-summary,
-.autokys-sv-view .sv-bundle-summary,
-.autokys-sv-view [data-role="sources"],
-.autokys-sv-view [data-role="records"] { display: none !important; }
+.autokys-sv-view .sv-legend { display: none; }
+.autokys-sv-view details[open] { max-height: 29vh; overflow: auto; }
 .autokys-sv-view .sv-source-key { display: inline-flex; align-items: center; gap: 4px; }
 .autokys-sv-view .sv-source-line { display: inline-block; width: 20px; border-top: 2px solid #50565a; }
 .autokys-sv-view .sv-source-line.syri { border-top-style: dashed; }
@@ -115,14 +112,13 @@ SV_VIEW_JS = r"""
   const RIBBON_COLORS = {INV_LIKE:"#007c91", SYN:"#b0b0b0", INV:"#dc2626", FRAG_INV:"#f97316", FUSION:"#dc2626",
     TRANS:"#dc2626", INS:"#16a34a", DEL:"#f59e0b", INS_DEL:"#0d9488", OTHER:"#64748b"};
   const RIBBON_PRIORITY = {INV_LIKE:0, SYN:0, INS_DEL:1, INS:2, DEL:2, FRAG_INV:2, INV:3, TRANS:4, FUSION:4};
-  const CALLERS = ["autokys", "syri", "svim-asm"];
-  const NAMES = {autokys: "AutoKyS", "autokys-typed": "AutoKyS (experimental)", syri: "SyRI",
+  const NAMES = {syri: "SyRI",
     "svim-asm": "SVIM-asm", paftools: "paftools.js", assemblytics: "Assemblytics", mumandco: "MUM&Co",
     nucdiff: "NucDiff", svanalyzer: "SVanalyzer", dipcall: "dipcall", pav: "PAV", svmu: "SVMU",
     gsalign: "GSAlign", "smartie-sv": "smartie-sv", sniffles: "Sniffles", cutesv: "cuteSV", pbsv: "pbsv",
     manta: "Manta", delly: "Delly", svim: "SVIM"};
-  const LANES = {autokys: 0, "autokys-typed": 18, syri: 6, "svim-asm": 12};
-  const DASHES = {autokys: "", "autokys-typed": "4 2 1 2", syri: "6 3", "svim-asm": "1 3"};
+  const LANES = {syri: 6, "svim-asm": 12};
+  const DASHES = {syri: "6 3", "svim-asm": "1 3"};
   const PALETTE_KEY = "AutoKyS.svPalette.v1";
   const validColor = value => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
   const SHARED = Symbol.for("AutoKySSVView.instances");
@@ -159,10 +155,8 @@ SV_VIEW_JS = r"""
     const linkEvents = new Map();
     const availableTypes = new Set(events.map(kind));
     const TYPES = Object.keys(COLORS).filter(k => availableTypes.has(k) || ["INV","DEL","INS","DUP","TRANS","OTHER"].includes(k));
-    const assessments = Array.isArray(bundle.assessments) ? bundle.assessments : [];
-    const uncertain = assessments.filter(a => a && a.status === "UNCERTAIN" && a.check === "orientation").length;
     const metadata = new Map((Array.isArray(bundle.callers) ? bundle.callers : []).filter(c => c && c.id).map(c => [c.id, c]));
-    const callers = Array.from(new Set((bundle.importedFiles ? [] : CALLERS).concat(Array.from(metadata.keys()),
+    const callers = Array.from(new Set(Array.from(metadata.keys()).concat(
       events.map(e => e.caller).filter(c => typeof c === "string"))));
     const totals = countBy(events);
     const byCaller = bundle.counts && bundle.counts.byCaller || {};
@@ -222,7 +216,7 @@ SV_VIEW_JS = r"""
       const input = control(el("input", "", undefined, wrap), roleName); input.type = "checkbox";
       el("span", "", label, wrap); return input;
     }
-    const enabled = checkbox(toolbar, colorLinks ? "SV color" : drawIntervals ? "SV calls" : "SV records", "enabled");
+    const enabled = checkbox(toolbar, drawIntervals ? "SV calls" : "SV records", "enabled");
     const includeFiltered = bundle.importedFiles
       ? checkbox(toolbar, "Include filtered calls", "includeFiltered") : null;
     const sourceLabel = el("label", "", "SV caller", toolbar);
@@ -277,19 +271,18 @@ SV_VIEW_JS = r"""
     for (const c of callers) {
       const key = el("span", "sv-source-key", undefined, legend);
       if(drawIntervals){const line = el("i", "sv-source-line " + c, undefined, key); line.setAttribute("aria-hidden", "true");}
-      el("span", "", name(c) + (c === "autokys" ? "" : " (reported)"), key);
+      el("span", "", name(c) + " (reported)", key);
     }
     const summary = role(el("div", "sv-summary", undefined, root), "summary");
     summary.setAttribute("aria-live", "polite");
     const bundleSummary = role(el("div", "sv-summary sv-bundle-summary", undefined, root), "bundle-summary");
     bundleSummary.textContent = "Bundle total: " + events.length + " available calls; " +
-      callers.map(c => name(c) + " " + totalFor(c)).join("; ") +
-      "; orientation-uncertain assessments " + uncertain;
+      callers.map(c => name(c) + " " + totalFor(c)).join("; ");
     const sources = role(el("details", "", undefined, root), "sources");
     el("summary", "", "Sources / status", sources);
-    el("p", "", "External calls are reported, not validated. Orientation assessments are not SV calls.", sources);
+    el("p", "", "These records come from external software. Check each source for filters and confidence.", sources);
     el("pre", "", json({callers: bundle.callers || [], counts: bundle.counts == null ? {} : bundle.counts,
-      assessments, importedSources: bundle.sources || []}), sources);
+      importedSources: bundle.sources || []}), sources);
     const sourceList = el("ul", "", undefined, sources);
     const files = new Map();
     for (const event of events) {

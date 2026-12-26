@@ -6,7 +6,7 @@ root = Path(__file__).parent
 version = re.search(r'__version__ = "([^"]+)"', (root / "synteny_plot/__init__.py").read_text()).group(1)
 setup(
     name="AutoKaryoScope", version=version,
-    description="Interactive synteny visualization with conservative SV evidence reporting",
+    description="Interactive synteny visualization with external SV imports and centromere views",
     long_description=(root / "README.md").read_text(encoding="utf-8"),
     long_description_content_type="text/markdown",
     packages=find_packages(), include_package_data=True,

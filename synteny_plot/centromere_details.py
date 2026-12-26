@@ -14,7 +14,7 @@ from collections import defaultdict
 from pathlib import Path
 from urllib.parse import unquote
 
-from .annotation_bundle import _slot, _update, _dump
+from .annotation_bundle import CATALOG_SLOT, render_imported_tracks, _slot, _update, _dump
 from .annotation_inputs import REPEATS, candidate_files, read_candidates, repeat_path, _text
 from .matrix_provenance import validate_matrix_provenance
 
@@ -26,7 +26,7 @@ def read_bundle(bundle, overview_name="dolphin.overview.html", complex_name="dol
     path = bundle / complex_name
     if path.is_file():
         catalog, _ = _slot(path.read_text(encoding="utf-8"),
-                           r'<script type="application/json" id="catalog">([^<]+)</script>')
+                           CATALOG_SLOT)
     else:
         catalog = dict(species=[], links=[])
     return overview, genomes, config, span, catalog
@@ -265,8 +265,8 @@ def build_details(bundle, output, *, sources=(), repeat_root=None, repeat_source
                   gff_feature_types=None):
     from .centromere_detail_view import render_detail
     from .centromere_ordered import summarize_comparison
-    if output.exists():
-        raise ValueError("Output must be a new directory; the original bundle is never overwritten")
+    if output.exists() or output.resolve().is_relative_to(bundle.resolve()):
+        raise ValueError("Choose a new output directory outside the source bundle")
     page, genomes, config, span, catalog = read_bundle(bundle,overview_name,complex_name)
     before = copy.deepcopy({k:v for k,v in config.items() if k != "centromeres"})
     add_sources(config,genomes,sources,gff_feature_types)
@@ -334,13 +334,9 @@ def build_details(bundle, output, *, sources=(), repeat_root=None, repeat_source
     (output/overview_name).write_text(overview,encoding="utf-8")
     if sources and (output/complex_name).is_file():
         page = (output/complex_name).read_text(encoding="utf-8")
-        _, slot = _slot(page,r'<script type="application/json" id="catalog">([^<]+)</script>')
+        _, slot = _slot(page,CATALOG_SLOT)
         page = _update(page,slot,catalog)
-        if 'for(const t of w.importedTracks||[])' not in page:
-            anchor = '    const known=originalTracks.get(r.k),computed=context.get(r.k);'
-            if page.count(anchor) != 1:
-                raise ValueError("Unsupported Complex view for new candidate tracks")
-            page = page.replace(anchor,'    for(const t of w.importedTracks||[])tracks.push({...t,row});\n'+anchor,1)
+        page = render_imported_tracks(page)
         (output/complex_name).write_text(page,encoding="utf-8")
     (output/"centromere.html").write_text(html,encoding="utf-8")
     (output/"centromere_details.json").write_text(_dump(data),encoding="utf-8")
@@ -434,7 +430,7 @@ def main(argv=None):
     except (OSError,ValueError,KeyError) as exc:
         p.exit(2,f"AutoKaryoScope centromere-details: {exc}\n")
     print(f"[centromere-details] {len(result['candidates'])} native candidates, "
-          f"{len(result['comparisons'])} local-window comparisons: {a.output/'dolphin.overview.html'}")
+          f"{len(result['comparisons'])} local-window comparisons: {a.output/a.overview}")
 
 
 if __name__ == "__main__":

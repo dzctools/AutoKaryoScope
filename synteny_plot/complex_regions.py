@@ -266,6 +266,7 @@ def build_region_data(manifest_path):
     by_id = {}
     for spec in _objects(doc, "rows"):
         row = {k:_text(spec.get(k), k) for k in ("id","label","chrom")}
+        row["species"] = _text(spec.get("species", row["label"]), "species")
         row.update({k:_integer(spec.get(k), k) for k in ("start","end")})
         if row["id"] in by_id or not 0 <= row["start"] < row["end"]:
             raise ValueError("duplicate row id or invalid window")

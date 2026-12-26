@@ -1,0 +1,4 @@
+include AutoKaryoScope.py environment.yml LICENSE README.md
+recursive-include docs *.md
+recursive-include examples *.tsv *.fai *.paf *.json *.vcf
+recursive-include tests *.py

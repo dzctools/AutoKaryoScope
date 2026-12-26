@@ -2,6 +2,11 @@
 
 [Back to the project homepage](../README.md)
 
+- [Inputs, filter selection, drawing and reports](usage.md)
+- [中文使用说明](使用说明.md)
+- [External SV callers and migration from rc15](external-sv.md)
+- [Version changes](changes.md)
+
 ## Import completed structural-variant results
 
 Read the **[SV result import guide](sv-import/README.md)** for:
@@ -12,4 +17,4 @@ Read the **[SV result import guide](sv-import/README.md)** for:
 - Coordinate conventions, missing values and common input errors.
 - Multiple callers, display behavior and output reports.
 
-The import options in this guide are included in AutoKaryoScope v1.3.0rc15. Check your installation with `AutoKaryoScope --version`.
+The import options in this guide are included in AutoKaryoScope v1.3.0rc21. Check your installation with `AutoKaryoScope --version`.

@@ -7,7 +7,7 @@ from pathlib import Path
 
 def open_maybe_gzip(path, mode="rt"):
     path = Path(path)
-    if str(path).endswith(".gz"):
+    if path.suffix.lower() == ".gz":
         return gzip.open(path, mode)
     return path.open(mode)
 
@@ -20,7 +20,6 @@ def safe_name(s):
 
 
 def natural_key(s):
-    import re
     parts = re.split(r"(\d+)", str(s))
     return [int(p) if p.isdigit() else p for p in parts]
 

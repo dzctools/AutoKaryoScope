@@ -6,7 +6,7 @@ Import completed structural-variant results into AutoKaryoScope without rerunnin
 
 [Caller arguments](#caller-specific-arguments) | [Commands](#complete-commands) | [Multiple files](#several-files-or-callers) | [Multiple pairs](#several-assembly-pairs) | [File structures](#file-contents-and-coordinates) | [Input checklist](#input-checklist)
 
-> **Software availability:** AutoKaryoScope v1.3.0rc15 includes the import formats below. Run `AutoKaryoScope --help-all` to see the formats supported by your installation.
+> **Software availability:** AutoKaryoScope v1.3.0rc21 supports the formats below. The former native AutoKyS summary parser was removed; see [migration notes](../external-sv.md#migrating-from-rc15). Run `AutoKaryoScope --help-all` to see the formats supported by your installation.
 
 ## Two different workflows
 
@@ -59,7 +59,6 @@ The standard VCF profiles retain caller labels and decode standard SV fields. Th
 | Automatic detection | `--sv-caller-file results.vcf --sv-caller-file-format auto` |
 | Standard SV VCF | `--sv-caller-file results.vcf --sv-caller-file-format vcf` |
 | Normalized event TSV | `--sv-caller-file events.tsv --sv-caller-file-format tsv` |
-| Native AutoKyS summary | `--sv-caller-file result.sv_summary.tsv --sv-caller-file-format autokys-summary` |
 
 Text and gzip-compressed input are supported. Convert binary BCF to VCF before import.
 
@@ -113,7 +112,7 @@ B	C	mumandco-vcf	BC.SVs_all.vcf
 C	D	pav-vcf	CD.vcf.gz
 ```
 
-The labels must match `--genome-labels`, or the default labels derived from the input filenames. Four inputs represent A/B, B/C and C/D, not all six possible pairs. Pairs without files have no imported assessment. A multi-pair native AutoKyS summary requires explicit pair selection in a source table using its original genome order.
+The labels must match `--genome-labels`, or the default labels derived from the input filenames. Four inputs represent A/B, B/C and C/D, not all six possible pairs. Pairs without files have no imported assessment.
 
 | Source-table column | Required content |
 | --- | --- |

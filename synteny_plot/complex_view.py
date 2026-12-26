@@ -133,15 +133,8 @@ const info=v=>v==null?"not reported":typeof v==="object"?JSON.stringify(v):Strin
 const region=(id,s,e)=>{const r=rows.get(id);return r.label+" · "+r.chrom+" "+fmt(s,e)};
 const eventColor=k=>eventColors.get(k)||"#65538a";
 const bedColor=c=>/^#(?:[a-f0-9]{3}|[a-f0-9]{6})$/i.test(c)?c:"#50776e";
-const nativeColors={INV:"#dc2626",INV_LIKE:"#007c91",INS:"#16a34a",DEL:"#f59e0b"};
-if(D.links.some(l=>l.nativeSvType)){
-  const select=$("mode");
-  select.add(new Option("AutoKyS SV support","native"));
-  select.value="native";
-}
 function color(l){
   if(l.kind!=="alignment") return eventColor(l.kind);
-  if($("mode").value==="native")return nativeColors[l.nativeSvType] || forward;
   if($("mode").value==="strand"){
     if(D.combined_evidence&&l.evidence==="anchored")return l.strand==="+"?anchorForward:anchorReverse;
     return l.strand==="+"?forward:reverse;
@@ -257,10 +250,7 @@ function drawKey(left,visible,bedKeys){
   if(paf.length){
     const used=new Set(paf.map(r=>color(r.l)));
     head($("mode").value==="identity"?"Whole PAF record identity":"PAF alignment");
-    if($("mode").value==="native"){
-      for(const [kind,c] of Object.entries(nativeColors))if(used.has(c))entry(c,kind);
-      if(used.has(forward))entry(forward,"Other alignments");
-    }else if($("mode").value==="identity"){
+    if($("mode").value==="identity"){
       for(const [,c,s] of [...idBins,[null,missing,"Not reported"]])if(used.has(c))entry(c,s);
     }else{
       if(used.has(forward))entry(forward,D.combined_evidence?"Previous PAF (+)":"Forward (+)");
@@ -453,7 +443,6 @@ function describe(rec){
       " ("+info(l.source_file)+":"+l.source_line+")")];
   if(paf){
     out.push("Whole PAF record identity: "+(l.identity==null?"not reported":(100*l.identity).toFixed(3)+"%"));
-    if(l.nativeSvType)out.push("AutoKyS: "+l.nativeSvType+" · "+l.nativeSvIds.join(", "));
     if(l.mapping_status)out.push("Mapping status: "+l.mapping_status);
     if(l.ambiguity){out.push("Multiple placements · ambiguous mapping");
       for(const w of l.ambiguity_evidence||[]){

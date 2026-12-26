@@ -8,6 +8,7 @@ from collections import defaultdict
 
 from .filters import (
     apply_filter_params,
+    block_tiebreak,
     collect_matched_chr_ids,
     filter_non_dominant_noise_by_dominant_pairs,
     filter_blocks_by_pair_aln,
@@ -192,7 +193,8 @@ def _dominant_alignment_initial_state(raw_blocks):
     dominant_keys = set()
     best_upper = {}
     best_lower = {}
-    for key, stat in pair_stats.items():
+    # Resolve equal-support partners by name, never by the first PAF row.
+    for key, stat in sorted(pair_stats.items()):
         pair, upper, lower = key
         upper_chr_key = (pair, upper)
         lower_chr_key = (pair + 1, lower)
@@ -209,12 +211,13 @@ def _dominant_alignment_initial_state(raw_blocks):
     dominant_records = []
     for key in sorted(dominant_keys):
         stat = pair_stats[key]
-        display_block = max(
+        display_block = min(
             stat["blocks"],
             key=lambda b: (
-                mapq_rank(b.get("mapq")),
-                int(b.get("alnLen", 0) or 0),
-                float(b.get("identity", 0.0) or 0.0),
+                -mapq_rank(b.get("mapq")),
+                -int(b.get("alnLen", 0) or 0),
+                -float(b.get("identity", 0.0) or 0.0),
+                block_tiebreak(b),
             )
         )
         skeleton_blocks.append(display_block)
@@ -489,7 +492,7 @@ def evaluate_final_metrics(blocks, baseline_blocks, params, *, dominant_chr_pair
 
 def _score_blocks_after_noise_filter(blocks, dominant_chr_pair_keys, params,
                                      enabled=True, continuity_gap_bp=5_000_000,
-                                     borderline_ratio=1.25, never_filter_to_zero=True):
+                                     borderline_ratio=1.25, never_filter_to_zero=True, protected_ids=()):
     if not enabled:
         return list(blocks), 0.0, {"status": "disabled", "noise_ratio": 0.0,
                                    "scored_blocks": len(blocks), "provisional_blocks": len(blocks)}
@@ -506,7 +509,7 @@ def _score_blocks_after_noise_filter(blocks, dominant_chr_pair_keys, params,
         pair_params=pair_params,
         continuity_gap_bp=continuity_gap_bp,
         borderline_ratio=borderline_ratio,
-        never_filter_to_zero=never_filter_to_zero,
+        never_filter_to_zero=never_filter_to_zero, protected_ids=protected_ids,
     )
     noise_ratio = 1.0 - (len(scored_blocks) / max(1, len(blocks)))
     info = dict(info or {})
@@ -568,18 +571,27 @@ def _alignment_sum(blocks):
     return sum(int(block.get("alnLen", 0) or 0) for block in blocks)
 
 
-def _gain_metrics(scored_blocks, dominant_chr_pair_keys, previous_dominant_keys=None, previous_noise_keys=None):
+def _gain_metrics(scored_blocks, dominant_chr_pair_keys, previous_dominant_keys=None, previous_noise_keys=None,
+                  *, canonical_ids=False):
     previous_dominant_keys = previous_dominant_keys or set()
     previous_noise_keys = previous_noise_keys or set()
 
     dominant_blocks, noise_blocks = _partition_scored_blocks(scored_blocks, dominant_chr_pair_keys)
-    dominant_keys = _block_key_set(dominant_blocks)
-    noise_keys = _block_key_set(noise_blocks)
-    new_dominant_keys = dominant_keys - previous_dominant_keys
-    new_noise_keys = noise_keys - previous_noise_keys
+    def changes(group, previous):
+        selected, added = set(), []
+        for block in group:
+            # Guided inputs already have one ID per equivalent placement.
+            # Set membership (never lexical ID ordering) distinguishes equal
+            # endpoints with different directed paths. Ablations retain the
+            # historical endpoint key when equivalence was not established.
+            key = block["alignmentId"] if canonical_ids else _block_key(block)
+            selected.add(key)
+            if key not in previous:
+                added.append(block)
+        return selected, added
 
-    new_dominant_blocks = [block for block in dominant_blocks if _block_key(block) in new_dominant_keys]
-    new_noise_blocks = [block for block in noise_blocks if _block_key(block) in new_noise_keys]
+    dominant_keys, new_dominant_blocks = changes(dominant_blocks, previous_dominant_keys)
+    noise_keys, new_noise_blocks = changes(noise_blocks, previous_noise_keys)
 
     return {
         "scored_blocks": len(scored_blocks),
@@ -732,18 +744,6 @@ def _select_rollback_snapshot(snapshots, noise_events):
         else:
             break
     return rollback_snapshot, worst_event
-
-
-def _cleanup_rank(gain_metrics, current_noise_count, block_limit):
-    noise_reduction = int(current_noise_count) - int(gain_metrics.get("non_dominant_block_count", 0) or 0)
-    over_limit = int(gain_metrics.get("scored_blocks", 0) or 0) - int(block_limit)
-    return (
-        noise_reduction,
-        over_limit >= 0,
-        int(gain_metrics.get("dominant_block_count", 0) or 0),
-        -int(gain_metrics.get("non_dominant_block_count", 0) or 0),
-        int(gain_metrics.get("scored_blocks", 0) or 0),
-    )
 
 
 def _perturb(state, rng=None):
@@ -920,7 +920,13 @@ def _apply_with_empty_rescue(raw_blocks, params, max_partners, partner_cap_mode,
 
 
 def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
-    """Return the historical best accepted objective, then apply block cleanup/cap.
+    """Guided ASA including admission, duplicate resolution and local protection."""
+    from .asa import run_asa, SYNTENY_GUIDED
+    return run_asa(raw_blocks, args, method=SYNTENY_GUIDED, seed=seed)
+
+
+def _guided_search(raw_blocks, args, *, seed=None, canonical_ids=False, search="synteny-guided"):
+    """Return the historical best accepted objective before local protection.
 
     The eight-item return tuple is unchanged. args.seed (or keyword seed) seeds
     a private RNG; absent/None generates and records a replayable integer seed.
@@ -945,8 +951,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
     optimizer_rounds = int(getattr(args, "optimizer_rounds", 200))
     start_temp = float(getattr(args, "optimizer_start_temp", 5.0))
     cooling = float(getattr(args, "optimizer_cooling", 0.97))
-    block_mode = bool(getattr(args, "block", False))
-    block_limit = max(1, int(getattr(args, "block_limit", 5000)))
     noise_config = {
         "enabled": bool(getattr(args, "auto_noise_filter", getattr(args, "final_noise_filter", True))),
         "continuity_gap_bp": max(0, int(getattr(args, "auto_noise_continuity_gap",
@@ -956,12 +960,12 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
         "never_filter_to_zero": bool(getattr(args, "auto_noise_never_filter_to_zero", True)),
     }
 
+    if search in ("coordinate", "random"):
+        return _grid_search(raw_blocks, search, rng, optimizer_rounds, noise_config, seed, max_partners,
+                            partner_cap_mode, target_chr_fill, min_coverage, target_blocks,
+                            fill_mode_block_threshold)
     dominant_init = _dominant_alignment_initial_state(raw_blocks)
     initial_seed_state = dict(dominant_init["state"])
-    initial_seed_state["min_pair_blocks"] = max(
-        int(initial_seed_state.get("min_pair_blocks", 1)),
-        int(getattr(args, "min_pair_blocks", 0)),
-    )
     initial_summary = dict(dominant_init["summary"])
     initial_summary.update({
         "seed": seed,
@@ -1008,7 +1012,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
         initial_state,
         **noise_config,
     )
-    current_gain = _gain_metrics(current_scored_blocks, dominant_chr_pair_keys)
+    current_gain = _gain_metrics(current_scored_blocks, dominant_chr_pair_keys, canonical_ids=canonical_ids)
     current_dominant_keys = current_gain["dominant_keys"]
     current_noise_keys = current_gain["noise_keys"]
     current_cov = len(collect_matched_chr_ids(current_scored_blocks)) / max(1, len(baseline_chr))
@@ -1038,9 +1042,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
     stop_reason = ""
     stopped_round = 0
     noise_events = []
-    block_stop_triggered = bool(block_mode and len(current_scored_blocks) >= block_limit)
-    if block_stop_triggered:
-        stop_reason = f"block_limit_reached:{len(current_scored_blocks)}>={block_limit}"
     accepted_snapshots = [
         _state_snapshot(
             0,
@@ -1115,8 +1116,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
         "nonempty": int(bool(current_scored_blocks)),
         "fill_mode_block_threshold": fill_mode_block_threshold,
         "score_mode": "noise_aware_self_stopping",
-        "block_mode": int(block_mode),
-        "block_limit": block_limit,
         "stopped": 0,
         "stop_reason": "",
         "rescue_rounds": initial_rescue_rounds,
@@ -1130,9 +1129,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
     })
 
     for round_id in range(1, optimizer_rounds + 1):
-        if block_stop_triggered:
-            break
-
         candidate = _perturb(current_state, rng)
 
         before, blocks, dropped, report, candidate, rescue_rounds, rescue_action, guard_action = _apply_with_empty_rescue(
@@ -1152,7 +1148,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
             scored_blocks,
             dominant_chr_pair_keys,
             current_dominant_keys,
-            current_noise_keys,
+            current_noise_keys, canonical_ids=canonical_ids,
         )
         cov = len(collect_matched_chr_ids(scored_blocks)) / max(1, len(baseline_chr))
         fill = _chr_fill_metrics(scored_blocks, baseline_chr, target_chr_fill, baseline_lengths)
@@ -1201,7 +1197,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
             accept = True
         else:
             prob = math.exp(delta / max(temperature, 1e-6))
-            if rng.random() < prob:
+            if rng.random() < prob and search != "greedy":
                 accept = True
 
         if accept:
@@ -1238,12 +1234,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
             )
             is_best = track_current(round_id)
 
-        block_limit_reached = bool(block_mode and accept and len(current_scored_blocks) >= block_limit)
-        if block_limit_reached:
-            block_stop_triggered = True
-            stopped_round = round_id
-            stop_reason = f"block_limit_reached:{len(current_scored_blocks)}>={block_limit}"
-
         history.append({
             "round": round_id,
             "stage": "optimizer",
@@ -1271,10 +1261,8 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
             "nonempty": int(bool(scored_blocks)),
             "fill_mode_block_threshold": fill_mode_block_threshold,
             "score_mode": "noise_aware_self_stopping",
-            "block_mode": int(block_mode),
-            "block_limit": block_limit,
-            "stopped": int(stop_relaxing or block_limit_reached),
-            "stop_reason": stop_reason if (stop_relaxing or block_limit_reached) else "",
+            "stopped": int(stop_relaxing),
+            "stop_reason": stop_reason if (stop_relaxing) else "",
             "rescue_rounds": rescue_rounds,
             "rescue_action": rescue_action,
             "guard_action": guard_action,
@@ -1285,7 +1273,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
             **state_columns(),
         })
 
-        if stop_relaxing or block_limit_reached:
+        if stop_relaxing:
             break
 
         temperature *= cooling
@@ -1353,7 +1341,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
                         scored_blocks,
                         dominant_chr_pair_keys,
                         current_dominant_keys,
-                        current_noise_keys,
+                        current_noise_keys, canonical_ids=canonical_ids,
                     )
                     cov = len(collect_matched_chr_ids(scored_blocks)) / max(1, len(baseline_chr))
                     fill = _chr_fill_metrics(scored_blocks, baseline_chr, target_chr_fill, baseline_lengths)
@@ -1379,7 +1367,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
                         accept = True
                     elif scored_blocks:
                         prob = math.exp(min(0.0, net_gain) / max(temperature, 1e-6))
-                        accept = rng.random() < prob
+                        accept = rng.random() < prob and search != "greedy"
 
                     selected = {
                         "param_name": param_name,
@@ -1455,8 +1443,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
                         "nonempty": int(bool(selected["scored_blocks"])),
                         "fill_mode_block_threshold": fill_mode_block_threshold,
                         "score_mode": "noise_aware_rollback_random_single_param",
-                        "block_mode": int(block_mode),
-                        "block_limit": block_limit,
                         "stopped": 0,
                         "stop_reason": stop_reason,
                         "rescue_rounds": selected["rescue_rounds"],
@@ -1505,8 +1491,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
                         "nonempty": int(bool(current_scored_blocks)),
                         "fill_mode_block_threshold": fill_mode_block_threshold,
                         "score_mode": "noise_aware_rollback_random_single_param",
-                        "block_mode": int(block_mode),
-                        "block_limit": block_limit,
                         "stopped": 1,
                         "stop_reason": stop_message,
                         "rescue_rounds": 0,
@@ -1540,151 +1524,6 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
     current_noise_ratio = historical_best["noise_ratio"]
     current_dominant_keys = set(historical_best["dominant_keys"])
     current_noise_keys = set(historical_best["noise_keys"])
-    cleanup_applied = False
-    if block_stop_triggered and current_scored_blocks:
-        current_gain = _gain_metrics(current_scored_blocks, dominant_chr_pair_keys)
-        current_noise_count = current_gain["non_dominant_block_count"]
-        best_cleanup = None
-        tunable_params = (
-            "min_block",
-            "min_identity",
-            "min_mapq",
-            "min_pair_aln",
-            "min_pair_blocks",
-        )
-
-        for param_name in tunable_params:
-            for candidate in _single_param_candidates(current_state, param_name):
-                before, blocks, dropped, report, candidate, rescue_rounds, rescue_action, guard_action = _apply_with_empty_rescue(
-                    raw_blocks,
-                    candidate,
-                    max_partners,
-                    partner_cap_mode,
-                )
-                scored_blocks, noise_ratio, noise_info = _score_blocks_after_noise_filter(
-                    blocks,
-                    dominant_chr_pair_keys,
-                    candidate,
-                    **noise_config,
-                )
-                if len(scored_blocks) < block_limit:
-                    continue
-                gain = _gain_metrics(scored_blocks, dominant_chr_pair_keys)
-                noise_reduction = current_noise_count - gain["non_dominant_block_count"]
-                if noise_reduction <= 0:
-                    continue
-                cov = len(collect_matched_chr_ids(scored_blocks)) / max(1, len(baseline_chr))
-                fill = _chr_fill_metrics(scored_blocks, baseline_chr, target_chr_fill, baseline_lengths)
-                score = _score(
-                    scored_blocks,
-                    target_blocks,
-                    cov,
-                    min_coverage,
-                    candidate,
-                    fill_metrics=fill,
-                    target_chr_fill=target_chr_fill,
-                    fill_mode_block_threshold=fill_mode_block_threshold,
-                    noise_ratio=noise_ratio,
-                )
-                rank = _cleanup_rank(gain, current_noise_count, block_limit)
-                cleanup = {
-                    "param_name": param_name,
-                    "candidate": candidate,
-                    "before": before,
-                    "blocks": blocks,
-                    "dropped": dropped,
-                    "report": report,
-                    "scored_blocks": scored_blocks,
-                    "noise_ratio": noise_ratio,
-                    "noise_info": noise_info,
-                    "gain": gain,
-                    "coverage": cov,
-                    "fill": fill,
-                    "score": score,
-                    "rank": rank,
-                    "noise_reduction": noise_reduction,
-                    "rescue_rounds": rescue_rounds,
-                    "rescue_action": rescue_action,
-                    "guard_action": guard_action,
-                }
-                if best_cleanup is None or rank > best_cleanup["rank"]:
-                    best_cleanup = cleanup
-
-        if best_cleanup is not None:
-            cleanup_applied = True
-            old_score = current_score
-            gain = best_cleanup["gain"]
-            current_state = dict(best_cleanup["candidate"])
-            current_blocks = best_cleanup["blocks"]
-            current_scored_blocks = best_cleanup["scored_blocks"]
-            current_score = best_cleanup["score"]
-            current_before = best_cleanup["before"]
-            current_drop = best_cleanup["dropped"]
-            current_report = best_cleanup["report"]
-            current_cov = best_cleanup["coverage"]
-            current_fill = best_cleanup["fill"]
-            current_reached = _target_status(current_scored_blocks, current_cov, current_fill, min_coverage)
-            current_noise_ratio = best_cleanup["noise_ratio"]
-            current_dominant_keys = gain["dominant_keys"]
-            current_noise_keys = gain["noise_keys"]
-            cleanup_round = history[-1]["round"] + 1
-            is_best = track_current(cleanup_round)
-            history.append({
-                "round": cleanup_round,
-                "stage": "block_cleanup",
-                "changed_param": best_cleanup["param_name"],
-                "temperature": temperature,
-                "score": current_score,
-                "accepted": 1,
-                "is_best": int(is_best),
-                "coverage": current_cov,
-                "raw_blocks": len(raw_blocks),
-                "blocks_before_partner_prune": len(current_before),
-                "dropped_by_partner_cap": len(current_drop),
-                "blocks": len(current_blocks),
-                "scored_blocks": len(current_scored_blocks),
-                "noise_ratio": current_noise_ratio,
-                "noise_filter_status": best_cleanup["noise_info"].get("status", ""),
-                "dominant_blocks": gain["dominant_block_count"],
-                "non_dominant_blocks": gain["non_dominant_block_count"],
-                "delta_dominant_blocks": 0,
-                "delta_noise_blocks": -best_cleanup["noise_reduction"],
-                "delta_dominant_aln": 0,
-                "delta_noise_aln": 0,
-                "net_gain": best_cleanup["noise_reduction"],
-                "current_blocks": len(current_blocks),
-                "current_scored_blocks": len(current_scored_blocks),
-                "target_reached": int(current_reached),
-                "nonempty": int(bool(current_scored_blocks)),
-                "fill_mode_block_threshold": fill_mode_block_threshold,
-                "score_mode": "block_limit_cleanup",
-                "block_mode": int(block_mode),
-                "block_limit": block_limit,
-                "stopped": 1,
-                "stop_reason": f"{stop_reason};cleanup_noise_reduction={best_cleanup['noise_reduction']}",
-                "rescue_rounds": best_cleanup["rescue_rounds"],
-                "rescue_action": best_cleanup["rescue_action"],
-                "guard_action": best_cleanup["guard_action"],
-                **initial_summary,
-                **current_fill,
-                "delta": current_score - old_score,
-                **current_state,
-                **state_columns(),
-            })
-
-    block_capped = False
-    before_cap_count = len(current_scored_blocks)
-    if block_mode and before_cap_count > block_limit:
-        block_capped = True
-        current_scored_blocks = sorted(
-            current_scored_blocks,
-            key=lambda block: (
-                int(block.get("alnLen", 0) or 0),
-                float(block.get("identity", 0.0) or 0.0),
-                mapq_rank(block.get("mapq")),
-            ),
-            reverse=True,
-        )[:block_limit]
 
     final_metrics = evaluate_final_metrics(
         current_scored_blocks, baseline, current_state,
@@ -1698,11 +1537,7 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
     current_blocks = current_scored_blocks
     final_round = history[-1]["round"] + 1
     final_stop_reason = stop_reason
-    if block_capped:
-        final_stop_reason += f";cap {before_cap_count}->{len(current_scored_blocks)}"
     score_mode = (
-        "block_limit_cap" if block_capped else
-        "block_limit_cleanup" if cleanup_applied else
         "noise_aware_rollback_random_single_param" if noise_events else
         "noise_aware_self_stopping"
     )
@@ -1712,24 +1547,22 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
         **final_metrics,
         **state_columns(),
         "round": final_round,
-        "stage": "block_cap" if block_capped else "final",
+        "stage": "final",
         "changed_param": "",
         "temperature": temperature,
         "score": current_score,
-        "accepted": int(block_capped),
+        "accepted": 0,
         "is_best": 0,
         "raw_blocks": len(raw_blocks),
         "blocks_before_partner_prune": len(current_before),
         "dropped_by_partner_cap": len(current_drop),
         "blocks": len(current_scored_blocks),
         "noise_ratio": current_noise_ratio,
-        "noise_ratio_scope": "selected_state_pre_cap_filter_rejection",
+        "noise_ratio_scope": "selected_state_filter_rejection",
         "noise_filter_status": "disabled" if not noise_config["enabled"] else "selected_state",
         "delta": 0.0,
         "net_gain": 0.0,
         "score_mode": score_mode,
-        "block_mode": int(block_mode),
-        "block_limit": block_limit,
         "stopped": 1,
         "stop_reason": final_stop_reason,
     })
@@ -1743,14 +1576,10 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
         "fill_mode_block_threshold": fill_mode_block_threshold,
         "score_mode": score_mode,
         "noise_ratio": current_noise_ratio,
-        "noise_ratio_scope": "selected_state_pre_cap_filter_rejection",
-        "block_mode": int(block_mode),
-        "block_limit": block_limit,
-        "block_capped": int(block_capped),
-        "block_cap_removed": before_cap_count - len(current_scored_blocks),
+        "noise_ratio_scope": "selected_state_filter_rejection",
         "auto_stop_reason": final_stop_reason,
         "auto_stopped_round": stopped_round,
-        "selection_policy": "historical_best_accepted_then_block_cleanup_and_cap",
+        "selection_policy": "historical_best_accepted",
         "search_current": search_current,
         "historical_best_score": historical_best["score"],
         "historical_best_round": historical_best["round"],
@@ -1773,3 +1602,79 @@ def auto_tune_paf_filters(raw_blocks, args, *, seed=None):
         current_report,
         current_before,
     )
+
+def _grid_search(rows, method, rng, rounds, noise, seed, cap, mode, fill_target,
+                 min_coverage, target_blocks, switch):
+    """Same score and initial state as guided search, different proposals."""
+    init = _dominant_alignment_initial_state(rows)
+    initial = init["state"]
+    keys = init["dominant_chr_pair_keys"]
+    dims = ("min_block", "min_identity", "min_mapq", "min_pair_aln", "min_pair_blocks")
+    totals, counts = defaultdict(int), defaultdict(int)
+    for row in rows:
+        pair = (row["pair"], row["upper"], row["lower"])
+        totals[pair] += row["alnLen"]
+        counts[pair] += 1
+    cols = ([r["alnLen"] for r in rows], [r["identity"] for r in rows],
+            [mapq_rank(r.get("mapq")) for r in rows if mapq_rank(r.get("mapq")) >= 0],
+            totals.values(), counts.values())
+    grid = {}
+    for k, col in zip(dims, cols):
+        values = sorted(col)
+        grid[k] = sorted({0, initial[k]} | {values[(len(values)-1)*q//100]
+                         for q in (0, 5, 10, 25, 50, 75, 90, 95, 100) if values})
+    baseline = collect_matched_chr_ids(rows)
+    lengths = _baseline_lengths(rows)
+    history, seen = [], set()
+    best = None
+
+    def try_state(proposal):
+        nonlocal best
+        if history:
+            key = tuple(proposal[k] for k in dims)
+            if key in seen:
+                return
+            seen.add(key)
+        before, trial, dropped, report, state, rescue, *_ = _apply_with_empty_rescue(rows, proposal, cap, mode)
+        kept, ratio, info = _score_blocks_after_noise_filter(trial, keys, state, **noise)
+        coverage = len(collect_matched_chr_ids(kept)) / max(1, len(baseline))
+        fill = _chr_fill_metrics(kept, baseline, fill_target, lengths)
+        score = _score(kept, target_blocks, coverage, min_coverage, state, fill_metrics=fill,
+                       target_chr_fill=fill_target, fill_mode_block_threshold=switch,
+                       noise_ratio=ratio) if kept else -1e18
+        accept = best is None or score > best[0]
+        if accept:
+            best = score, state, kept, coverage, dropped, report, before, len(history)
+        history.append(dict(state, stage=method if history else "initial", round=len(history),
+                            accepted=int(accept), score=score, absolute_score=score, seed=seed,
+                            raw_blocks=len(rows), blocks=len(kept), scored_blocks=len(kept),
+                            coverage=coverage, noise_ratio=ratio, noise_filter_status=info["status"],
+                            rescue_rounds=rescue, score_mode=method, **fill))
+
+    try_state(initial)
+    if method == "random":
+        for _ in range(rounds):
+            try_state(dict(initial, **{k:rng.choice(grid[k]) for k in dims}))
+    else:
+        while len(seen) < rounds:
+            start = best[0]
+            for k in dims:
+                center = best[1]
+                for v in grid[k]:
+                    if len(seen) >= rounds:
+                        break
+                    if v != center[k]:
+                        try_state(dict(center, **{k:v}))
+            if best[0] <= start:
+                break
+    score, state, kept, coverage, dropped, report, before, winner = best
+    history.append(dict(history[winner], stage="final", round=len(history), selected=1))
+    params = dict(state, seed=seed, max_partners_per_chr=cap, partner_cap_mode=mode,
+                  target_blocks=target_blocks, target_chr_fill=fill_target,
+                  dominant_chr_pair_keys=keys, dominant_chr_pair_records=init["dominant_chr_pair_records"],
+                  auto_noise_filter=noise["enabled"], auto_noise_continuity_gap=noise["continuity_gap_bp"],
+                  auto_noise_borderline_ratio=noise["borderline_ratio"],
+                  auto_noise_never_filter_to_zero=noise["never_filter_to_zero"],
+                  score_mode=method, historical_best_score=score, historical_best_round=winner,
+                  search_grid=grid)
+    return kept, params, history, score, coverage, dropped, report, before

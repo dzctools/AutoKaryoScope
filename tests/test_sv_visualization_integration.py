@@ -21,7 +21,7 @@ def native_inv_block():
 
 
 class MultiCallerViewerIntegration(unittest.TestCase):
-    def test_build_and_attach_preserves_native_and_three_external_callers(self):
+    def test_build_and_attach_drops_stale_native_and_preserves_three_external_callers(self):
         block = native_inv_block()
         page = build_html(
             genomes=[{"label":"A", "records":[{"seq_id":"chr1", "length":1000}]},
@@ -29,7 +29,7 @@ class MultiCallerViewerIntegration(unittest.TestCase):
             blocks=[block], init_turns=[], title="integration", width=800, height=400,
             margin_left=20, margin_right=20, row_ys=[100,300], bar_height=20,
             gap_ratio=.02, curvature=.2, link_opacity=.5, min_line_width=1,
-            max_line_width=5, sv_events=(), inversion_links=())
+            max_line_width=5)
         imported = []
         for i, caller in enumerate(("syri", "svim-asm", "paftools")):
             imported.append(dict(id=f"ext{i}", pair=0, reference="A", query="B",
@@ -52,9 +52,11 @@ class MultiCallerViewerIntegration(unittest.TestCase):
         self.assertIn("syri", final)
         self.assertIn("svim-asm", final)
         self.assertIn("paftools", final)
-        # attach_overview must retain the native full-INV qualification hook.
-        self.assertIn("nativePafDirect", final)
-        self.assertIn("native_paf_strand_direct", final)
+        # Never restore stale native SV assignments from a historical block.
+        self.assertNotIn("nativePafDirect", final)
+        self.assertNotIn("native_paf_strand_direct", final)
+        self.assertNotIn("runtime:EV000001", final)
+        self.assertNotIn("autokys-typed", final)
 
 
 if __name__ == "__main__":

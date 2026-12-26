@@ -31,10 +31,16 @@ def build(source, manifests, out, fai_paths=None, chromosome_table=None):
         stage=Path(tmp)/"bundle"
         stage.mkdir()
         options=[]
+        from .sv_visualization import embedded_bundle, attach_region
+        from .sv_import import embed_pages
+        evidence = embedded_bundle(page) if manifests else None
         for i,manifest in enumerate(manifests,1):
             doc=json.loads(manifest.read_text(encoding="utf-8"))
             filename=f"region_{i}.html"
             export_region(manifest,stage/filename,"index.html",mark=True)
+            if evidence is not None:
+                path = stage / filename
+                embed_pages({path: attach_region(path.read_text(encoding="utf-8"))}, evidence)
             region=" / ".join(r["chrom"] for r in doc["rows"])
             options.append(f'<option value="{filename}">{html.escape(region)}</option>')
         controls='<label title="Fit the entire genome map into the visible canvas"><input type="checkbox" id="atlasFit" checked> Fit map</label>'
@@ -61,7 +67,7 @@ body.atlas-fit #resizeHandle{display:none}body.atlas-fit #canvasWrap{width:100%;
 .toolbar:not(.atlas-expanded)>:not(#chromPickerOpen):not(#atlasLarge):not(#atlasNuclear):not(#atlasLoci):not(#atlasMore):not(:has(#atlasFit)){display:none}
 #atlasLoci{max-width:48vw}.toolbar input,.toolbar select{max-width:90vw}}</style>
 <script>(()=>{const fit=document.getElementById('atlasFit'), toolbar=document.querySelector('.toolbar');
-const size=()=>document.body.style.setProperty('--atlas-height',Math.max(180,innerHeight-toolbar.getBoundingClientRect().height)+'px');
+const size=()=>document.body.style.setProperty('--atlas-height',Math.max(180,innerHeight-toolbar.getBoundingClientRect().height-(document.getElementById('sv-panel')?.offsetHeight||0))+'px');
 function update(){size();document.body.classList.toggle('atlas-fit',fit.checked)}
 fit.onchange=update;window.addEventListener('resize',size);new ResizeObserver(size).observe(toolbar);update();
 const more=document.getElementById('atlasMore');more.onclick=()=>more.setAttribute('aria-expanded',String(toolbar.classList.toggle('atlas-expanded')));

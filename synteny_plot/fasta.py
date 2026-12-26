@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Sequence record parsing and chromosome/contig filtering."""
 
+from contextlib import contextmanager
+import gzip
+import re
+import zlib
 from pathlib import Path
-
-from .utils import open_maybe_gzip
 
 FASTA_SUFFIXES = {".fa", ".fasta", ".fna", ".fas"}
 
@@ -20,122 +22,149 @@ def is_fasta_input(path):
     return bool(suffixes and suffixes[-1] in FASTA_SUFFIXES)
 
 
+# Accept soft masks and gap symbols. Count supplied positions without
+# silently stripping embedded spaces or numbering.
+_BASES = re.compile(r"[A-Za-z.*?-]+")
+
+
+@contextmanager
+def _open(path):
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    try:
+        with opener(path, "rt", encoding="utf-8") as src:
+            yield src
+    except (UnicodeDecodeError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError(f"{path}: unreadable or truncated sequence file: {exc}") from exc
+
+
 def _check_records(records, path):
     if not records:
-        raise RuntimeError(f"No sequence records found in {path}")
-
-    ids = [r["seq_id"] for r in records]
-    dup = sorted(set(x for x in ids if ids.count(x) > 1))
-    if dup:
-        raise ValueError(f"Duplicated sequence IDs found in {path}: {dup[:20]}")
-
+        raise ValueError(f"No sequence records found in {path}")
+    seen = set()
+    duplicates = set()
+    for record in records:
+        name = record["seq_id"]
+        if name in seen:
+            duplicates.add(name)
+        seen.add(name)
+    if duplicates:
+        raise ValueError(f"Duplicated sequence IDs found in {path}: {sorted(duplicates)[:20]}")
     return records
 
 
+def _name(value, path, line):
+    if not value or value == "*" or not value.isprintable() or len(value.split()) != 1 or value.strip() != value:
+        raise ValueError(f"{path}:{line}: invalid sequence ID {value!r}")
+    return value
+
+
 def _read_fasta_records(path):
-    path = Path(path)
-
     records = []
-    name = None
-    length = 0
-    order = 0
-
-    with open_maybe_gzip(path, "rt") as f:
-        for line in f:
-            line = line.rstrip("\n")
+    header = 0
+    with _open(path) as src:
+        for line_no, raw in enumerate(src, 1):
+            line = raw.rstrip("\r\n")
             if not line:
                 continue
-
             if line.startswith(">"):
-                if name is not None:
-                    records.append({"seq_id": name, "length": length, "order": order})
-                    order += 1
-                name = line[1:].split()[0]
-                length = 0
+                if records and not records[-1]["length"]:
+                    raise ValueError(f"{path}:{header}: empty sequence for {records[-1]['seq_id']}")
+                header = line_no
+                fields = line[1:].split(None, 1)
+                name = _name(fields[0] if fields else "", path, line_no)
+                records.append({"seq_id": name, "length": 0, "order": len(records)})
+            elif not records:
+                raise ValueError(f"{path}:{line_no}: sequence before first FASTA header")
+            elif not _BASES.fullmatch(line):
+                raise ValueError(f"{path}:{line_no}: invalid FASTA sequence line")
             else:
-                length += len(line.strip())
-
-    if name is not None:
-        records.append({"seq_id": name, "length": length, "order": order})
-
+                records[-1]["length"] += len(line)
+    if records and not records[-1]["length"]:
+        raise ValueError(f"{path}:{header}: empty sequence for {records[-1]['seq_id']}")
     return _check_records(records, path)
 
 
-def _read_fai_records(path):
-    path = Path(path)
-    records = []
-    with open_maybe_gzip(path, "rt") as f:
-        for order, line in enumerate(f):
-            if not line.strip() or line.startswith("#"):
+def _rows(path):
+    with _open(path) as src:
+        for line_no, raw in enumerate(src, 1):
+            if not raw.strip() or raw.lstrip().startswith("#"):
                 continue
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 2:
-                parts = line.split()
-            if len(parts) < 2:
-                raise ValueError(f"Invalid FAI line in {path}: {line.rstrip()}")
-            records.append({"seq_id": parts[0], "length": int(parts[1]), "order": len(records)})
+            # Preserve empty tab-separated fields so a missing coordinate
+            # cannot shift the following column into its place.
+            fields = raw.rstrip("\r\n").split("\t") if "\t" in raw else raw.split()
+            _name(fields[0], path, line_no)
+            yield line_no, fields
+
+
+def _uint(value, path, line_no):
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError(f"{path}:{line_no}: expected a nonnegative integer, found {value!r}")
+    return int(value)
+
+
+def _read_fai_records(path):
+    records = []
+    width = None
+    for line_no, fields in _rows(path):
+        if len(fields) not in (2, 5, 6) or (width is not None and len(fields) != width):
+            raise ValueError(f"{path}:{line_no}: expected a consistent two-column size table or FAI index")
+        width = len(fields)
+        length, *index = [_uint(v, path, line_no) for v in fields[1:]]
+        if not length:
+            raise ValueError(f"{path}:{line_no}: sequence length must be positive")
+        if index:
+            offset, bases, line_width, *quality = index
+            if not bases or line_width < bases or (quality and quality[0] <= offset):
+                raise ValueError(f"{path}:{line_no}: invalid FAI line dimensions or offsets")
+        records.append({"seq_id": fields[0], "length": length, "order": len(records)})
     return _check_records(records, path)
 
 
 def _read_bed_records(path):
-    path = Path(path)
+    # PAF coordinates use a zero origin. Preserve first-appearance order.
     spans = {}
-    order = {}
-    with open_maybe_gzip(path, "rt") as f:
-        for line in f:
-            if not line.strip() or line.startswith("#"):
-                continue
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 3:
-                parts = line.split()
-            if len(parts) < 3:
-                raise ValueError(f"Invalid BED line in {path}: {line.rstrip()}")
-            chrom = parts[0]
-            start = int(float(parts[1]))
-            end = int(float(parts[2]))
-            if end < start:
-                start, end = end, start
-            if chrom not in spans:
-                spans[chrom] = [start, end]
-                order[chrom] = len(order)
-            else:
-                spans[chrom][0] = min(spans[chrom][0], start)
-                spans[chrom][1] = max(spans[chrom][1], end)
-    records = [
-        {"seq_id": chrom, "length": spans[chrom][1] - spans[chrom][0], "order": order[chrom]}
-        for chrom in sorted(order, key=order.get)
-    ]
+    for line_no, fields in _rows(path):
+        if len(fields) < 3:
+            raise ValueError(f"{path}:{line_no}: expected BED chromosome, start and end")
+        chrom = fields[0]
+        start, end = [_uint(v, path, line_no) for v in fields[1:3]]
+        if start >= end:
+            raise ValueError(f"{path}:{line_no}: expected BED start < end")
+        a, b = spans.get(chrom, (start, end))
+        spans[chrom] = min(a, start), max(b, end)
+    records = []
+    for name, (start, end) in spans.items():
+        if start != 0:
+            raise ValueError(f"{path}: BED chromosome {name!r} must include a row starting at 0. "
+                             "Provide complete chromosome sizes or convert BED and PAF to window-relative coordinates.")
+        records.append({"seq_id": name, "length": end, "order": len(records)})
     return _check_records(records, path)
 
 
 def read_fasta_records(genome_path):
-    """Read chromosome records from FASTA, samtools .fai, or BED-like length files."""
-    genome_path = Path(genome_path)
-    if not genome_path.exists():
-        raise FileNotFoundError(f"Genome/record file not found: {genome_path}")
+    """Read FASTA, samtools .fai, two-column sizes or BED chromosome spans."""
+    path = Path(genome_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Genome/record file not found: {path}")
+    suffixes = _path_suffixes(path)
+    suffix = suffixes[-1] if suffixes else ""
+    if suffix in FASTA_SUFFIXES:
+        return _read_fasta_records(path)
+    if suffix in {".fai", ".sizes"}:
+        return _read_fai_records(path)
+    if suffix == ".bed":
+        return _read_bed_records(path)
 
-    suffixes = _path_suffixes(genome_path)
-    if ".fai" in suffixes:
-        return _read_fai_records(genome_path)
-    if ".bed" in suffixes:
-        return _read_bed_records(genome_path)
-    if any(s in FASTA_SUFFIXES for s in suffixes):
-        return _read_fasta_records(genome_path)
-
-    with open_maybe_gzip(genome_path, "rt") as f:
-        for line in f:
-            if not line.strip():
+    with _open(path) as src:
+        for line in src:
+            if not line.strip() or line.lstrip().startswith("#"):
                 continue
             if line.startswith(">"):
-                return _read_fasta_records(genome_path)
-            parts = line.split()
-            if len(parts) >= 3:
-                return _read_bed_records(genome_path)
-            if len(parts) >= 2:
-                return _read_fai_records(genome_path)
-            break
-
-    raise ValueError(f"Cannot detect input format for {genome_path}; use FASTA, .fai, or BED")
+                return _read_fasta_records(path)
+            if len(line.split()) >= 3:
+                return _read_bed_records(path)
+            return _read_fai_records(path)
+    raise ValueError(f"Cannot detect input format for {path}; use FASTA, .fai, or BED")
 
 
 def filter_records_by_length(records, min_chr_len):
