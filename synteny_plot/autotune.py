@@ -13,7 +13,7 @@ from .filters import (
     filter_non_dominant_noise_by_dominant_pairs,
     filter_blocks_by_pair_aln,
     filter_blocks_by_pair_count,
-    prune_chr_partners_by_block_count,
+    prune_chr_partners,
     interval_union_length,
     known_mapq,
     mapq_rank,
@@ -286,7 +286,7 @@ def _dominant_alignment_initial_state(raw_blocks):
 def _apply(raw_blocks, params, max_partners, partner_cap_mode):
     before = apply_filter_params(raw_blocks, params)
 
-    after, dropped, report = prune_chr_partners_by_block_count(
+    after, dropped, report = prune_chr_partners(
         before,
         max_partners=max_partners,
         mode=partner_cap_mode,
@@ -1630,11 +1630,10 @@ def _grid_search(rows, method, rng, rounds, noise, seed, cap, mode, fill_target,
 
     def try_state(proposal):
         nonlocal best
-        if history:
-            key = tuple(proposal[k] for k in dims)
-            if key in seen:
-                return
-            seen.add(key)
+        key = tuple(proposal[k] for k in dims)
+        if key in seen:
+            return
+        seen.add(key)
         before, trial, dropped, report, state, rescue, *_ = _apply_with_empty_rescue(rows, proposal, cap, mode)
         kept, ratio, info = _score_blocks_after_noise_filter(trial, keys, state, **noise)
         coverage = len(collect_matched_chr_ids(kept)) / max(1, len(baseline))
@@ -1646,6 +1645,8 @@ def _grid_search(rows, method, rng, rounds, noise, seed, cap, mode, fill_target,
         if accept:
             best = score, state, kept, coverage, dropped, report, before, len(history)
         history.append(dict(state, stage=method if history else "initial", round=len(history),
+                            grid_proposal={k: proposal[k] for k in dims}, target_blocks=target_blocks,
+                            block_target_reached=int(target_blocks > 0 and len(kept) >= target_blocks),
                             accepted=int(accept), score=score, absolute_score=score, seed=seed,
                             raw_blocks=len(rows), blocks=len(kept), scored_blocks=len(kept),
                             coverage=coverage, noise_ratio=ratio, noise_filter_status=info["status"],
@@ -1656,12 +1657,12 @@ def _grid_search(rows, method, rng, rounds, noise, seed, cap, mode, fill_target,
         for _ in range(rounds):
             try_state(dict(initial, **{k:rng.choice(grid[k]) for k in dims}))
     else:
-        while len(seen) < rounds:
+        while len(seen) - 1 < rounds:
             start = best[0]
             for k in dims:
                 center = best[1]
                 for v in grid[k]:
-                    if len(seen) >= rounds:
+                    if len(seen) - 1 >= rounds:
                         break
                     if v != center[k]:
                         try_state(dict(center, **{k:v}))

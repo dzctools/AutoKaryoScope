@@ -184,7 +184,7 @@ def activation(dest,args):
     return dict(active=True,status='conditional_or_active',reason='See full help and effective run stages for context')
 
 
-def describe(parser,args,base_defaults,config_parameters,argv,optimizer_meta):
+def describe(parser,args,base_defaults,config_parameters,argv,optimizer_meta,*,selector_requests=None):
     explicit=explicit_destinations(parser,argv)
     if getattr(args, "positional_genomes", None):
         explicit.add("positional_genomes")
@@ -206,13 +206,19 @@ def describe(parser,args,base_defaults,config_parameters,argv,optimizer_meta):
     source = ("command_line" if explicit & selectors else
               "config.parameters" if selectors & set(config_parameters) else "default")
     for name in selectors.intersection(parameters):
-        parameters[name]["source"] = source
+        row = parameters[name]
+        row["requested_source"] = row["source"]
+        if selector_requests is not None:
+            row["requested"] = selector_requests[name] if name in explicit or name in config_parameters else None
+        row["source"] = source
+        if name == "asa_method" and not args.auto_tune_paf:
+            row.update(value=None, effective=None, reason="Manual filtering disables automatic ASA methods")
     return dict(schema='autokys.effective_config.v1',phase='declared_before_input',phases=[dict(name='declared_before_input')],parameters=parameters,
                 optimizer=optimizer_meta,
                 data_derived_pending=['selected chromosome cutoff/fallback','dominant skeleton and per-pair ASA thresholds','mapping preset selection','automatic margins/height','HTML input chromosome order and display-only flips'],
                 browser_layout=dict(status='not_yet_rendered',actual_order_source='SVG metadata autokys-render-trace, window.AUTOKARYOSCOPE_RENDER_TRACE or Export layout trace JSON; not inferred from loaded order'),
                 formulas=dict(auto_min_chr_len='max(auto_min_chr_len_floor, longest_sequence_length * auto_min_chr_len_ratio) when min_chr_len=0; retain longest if selection is empty',
-                              auto_height='top_y + row_gap * (number_of_genomes - 1) + 170 when height=0',
+                              auto_height='max(height, top_y + row_gap * (number_of_genomes - 1) + max(170, ceil(bar_height / 2) + 158)) before browser annotations',
                               per_pair_threads='max(1, threads // max(1,min(threads,pair_workers,number_of_adjacent_pairs)))'),
                 non_dependencies=['External event records are independent of the final drawing caps'],
                 warning='Pre-input configuration is not the final data-derived ASA state, evidence of biological normality, or a claim of optimal defaults.')
@@ -250,7 +256,7 @@ def explanation(report):
            'Data-derived thresholds are reported after an actual analysis, not guessed here.','']
     for key,row in report['parameters'].items():
         lines.append(f"{key} = {json.dumps(row['value'])} [{row['source']}; {row['status']}; active={row['active']}]")
-        if key in MANUAL_FILTERS or key in {'block', 'block_limit', 'block_strategy', 'max_blocks'}:
+        if key in MANUAL_FILTERS or key in {'block', 'block_limit', 'block_strategy', 'max_blocks', 'asa_method'}:
             lines.append('  ' + row['reason'])
     lines+=['','Optimizer schedule: '+json.dumps(report['optimizer'],sort_keys=True),
             'Independent controls: '+ '; '.join(report['non_dependencies'])]

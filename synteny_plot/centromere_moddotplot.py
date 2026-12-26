@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import re
 
+from .matrix_provenance import validate_matrix_provenance
 from .centromere_similarity import LIMITS, _integer, _load_manifest, _sha
 
 
@@ -22,18 +23,36 @@ HEADER = ["#query_name", "query_start", "query_end", "reference_name",
 METHOD = "ModDotPlot 1.0.1 canonical k-mer containment ANI estimate"
 
 
-def split_imported_matrices(matrices, regions):
+def split_imported_matrices(matrices, regions, *, genomes=None):
     """Keep cross matrices and validated self matrices; return candidates to compute."""
     if not isinstance(matrices, list):
         raise ValueError("--centromere-matrices must contain a JSON list")
     by_id = {r["id"]: r for r in regions}
+    lengths = None
+    if genomes is not None:
+        lengths = {g["label"]: {r["seq_id"]: r["length"] for r in g["records"]} for g in genomes}
+        by_id = {r["id"]: dict(r, species=genomes[r["row"]]["label"]) for r in regions}
     valid_self, cross = [], []
     covered = set()
     for matrix in matrices:
         if not isinstance(matrix, dict):
             raise ValueError("--centromere-matrices contains a non-object record")
         upper_id, lower_id = matrix.get("upperId"), matrix.get("lowerId")
+        if not isinstance(upper_id, str) or not isinstance(lower_id, str):
+            raise ValueError("Matrix needs two candidate IDs")
         is_self = upper_id == lower_id and upper_id in by_id
+        # The legacy two-argument API only partitions inputs. Actual reuse
+        # requires the native assembly inventory, including for cross matrices.
+        if lengths is not None:
+            if is_self and not matrix.get("cells"):
+                print(f"[warning] Recomputing empty or non-inline self matrix for {upper_id}", file=sys.stderr)
+                continue  # Empty or shard-only self matrices must be recomputed.
+            validate_matrix_provenance(matrix, by_id, lengths, native_scope=True, require_inline=True)
+            if matrix.get("parameters", {}).get("identityUnits", "fraction") != "fraction":
+                raise ValueError("Overview matrix imports need fraction units")
+            if matrix.get("status", "complete") != "complete":
+                raise ValueError("Incomplete imported matrix")
+
         if not is_self:
             cross.append(matrix)
             continue
@@ -41,6 +60,8 @@ def split_imported_matrices(matrices, regions):
         uw, lw = matrix.get("upperWindow"), matrix.get("lowerWindow")
         shape, cells = matrix.get("shape"), matrix.get("cells")
         source = matrix.get("source", {})
+        if not isinstance(source, dict):
+            raise ValueError("Invalid self matrix source")
         drawable = (isinstance(cells, list) and any(
             isinstance(cell, dict) and isinstance(cell.get("estimatedIdentity"), (int, float))
             and math.isfinite(cell["estimatedIdentity"]) and 0 <= cell["estimatedIdentity"] <= 1
@@ -56,10 +77,19 @@ def split_imported_matrices(matrices, regions):
                  and source.get("upperSpecies", region["species"]) == region["species"]
                  and source.get("lowerSpecies", region["species"]) == region["species"]
                  and (matrix.get("method") == METHOD or source.get("officialVersion") == "1.0.1"))
+        if lengths is not None and valid:
+            if (matrix.get("method", METHOD) != METHOD or
+                    source.get("officialVersion", "1.0.1") != "1.0.1" or
+                    matrix.get("measureKind", "estimatedIdentity") != "estimatedIdentity"):
+                raise ValueError("Contradictory ModDotPlot self matrix metadata")
+            if upper_id in covered:
+                raise ValueError(f"Duplicate imported self matrix for {upper_id}")
         if valid and upper_id not in covered:
             valid_self.append(matrix)
             covered.add(upper_id)
         elif not valid:
+            if lengths is not None:
+                print(f"[warning] Recomputing unusable self matrix for {upper_id}", file=sys.stderr)
             # A stale/empty self record must never suppress a real run.
             continue
     return cross + valid_self, [r for r in regions if r["id"] not in covered]
@@ -118,6 +148,7 @@ def matrix_from_bedpe(path, upper, lower, window, identity_floor):
                                 missingPolicy="Mask bins with no A/C/G/T bases; do not treat unreported bins as zero"),
                 source=dict(file=str(Path(path).resolve()), sha256=_sha(path), upperFasta=upper["fasta"],
                             lowerFasta=lower["fasta"], upperChrom=upper["chrom"], lowerChrom=lower["chrom"],
+                            upperSpecies=upper.get("species"), lowerSpecies=lower.get("species"),
                             publication="https://doi.org/10.1093/bioinformatics/btae493"),
                 missingBins=dict(upper=sorted(missing[0]), lower=sorted(missing[1]), reason="no_called_bases"),
                 counts=dict(reported=len(cells), masked=domains-available, notReported=available-len(cells),
@@ -127,6 +158,8 @@ def matrix_from_bedpe(path, upper, lower, window, identity_floor):
 def native_self_matrices(overview, regions, fasta_by_species):
     """Measure native FASTA intervals during a normal plot run with ModDotPlot 1.0.1."""
     from .centromere_profiles import iter_native_sequences, profile
+    from .centromeres import _species_key
+    labels = {_species_key(label): label for label in fasta_by_species}
 
     try:
         version = metadata.version("moddotplot")
@@ -165,7 +198,8 @@ def native_self_matrices(overview, regions, fasta_by_species):
                 message = (f"ModDotPlot produced no matrix for {region['species']}/{region['chr']} "
                            f"[{region['start']}, {region['end']}); see {log}.")
                 raise RuntimeError(message)
-            native_row = dict(id=region["id"], chrom=region["chr"], start=region["start"], end=region["end"],
+            native_row = dict(id=region["id"], species=labels.get(_species_key(region["species"]), region["species"]),
+                          chrom=region["chr"], start=region["start"], end=region["end"],
                           seqName=name, sequence=sequence.upper().decode("ascii"),
                           fasta=dict(path=str(source), header=region["chr"], length=len(sequence),
                                      sequenceSha256=measured["sequenceSha256"]))

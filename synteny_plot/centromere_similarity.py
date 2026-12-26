@@ -418,6 +418,7 @@ def run_matrices(manifest_path, output_dir, window=5000, threads=2, minimap2="mi
                              "method": METHOD, "parameters": params,
                              "source": {"runManifest": str(output / "run.json"), "rawPaf": str(paf),
                                         "upperChrom": a["chrom"], "lowerChrom": b["chrom"],
+                                        "upperSpecies": a["species"], "lowerSpecies": b["species"],
                                         "upper": a["fasta"], "lower": b["fasta"], "references": REFERENCES},
                              "status": "complete", "absentCellStatus": "no_match",
                              "missingBins": {"upper": missing_upper, "lower": missing_lower,

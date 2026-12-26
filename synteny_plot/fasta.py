@@ -84,14 +84,31 @@ def _read_fasta_records(path):
     return _check_records(records, path)
 
 
-def _rows(path):
+def _size_comment(raw, fields):
+    # Preserve prose comments and conventional headers, but never hide a
+    # malformed tabular record just because its ID starts with '#'.
+    if len(fields) == 1:
+        return True
+    if raw.lstrip().startswith("# "):
+        # A literal '#' is also a valid ID in a space-delimited size table.
+        return not ("\t" not in raw and fields[1].isascii() and fields[1].isdecimal())
+    header = [field.lower() for field in fields]
+    return (header[0] in {"#name", "#chrom", "#chr", "#chromosome", "#seq_id", "#seqid"}
+            and header[1] in {"length", "size", "chromsize"}
+            and header[2:] in ([], ["offset", "linebases", "linewidth"],
+                               ["offset", "linebases", "linewidth", "qualoffset"]))
+
+
+def _rows(path, *, bed=False):
     with _open(path) as src:
         for line_no, raw in enumerate(src, 1):
-            if not raw.strip() or raw.lstrip().startswith("#"):
+            if not raw.strip():
                 continue
             # Preserve empty tab-separated fields so a missing coordinate
             # cannot shift the following column into its place.
             fields = raw.rstrip("\r\n").split("\t") if "\t" in raw else raw.split()
+            if raw.lstrip().startswith("#") and (bed or _size_comment(raw, fields)):
+                continue
             _name(fields[0], path, line_no)
             yield line_no, fields
 
@@ -123,7 +140,7 @@ def _read_fai_records(path):
 def _read_bed_records(path):
     # PAF coordinates use a zero origin. Preserve first-appearance order.
     spans = {}
-    for line_no, fields in _rows(path):
+    for line_no, fields in _rows(path, bed=True):
         if len(fields) < 3:
             raise ValueError(f"{path}:{line_no}: expected BED chromosome, start and end")
         chrom = fields[0]
@@ -155,15 +172,24 @@ def read_fasta_records(genome_path):
     if suffix == ".bed":
         return _read_bed_records(path)
 
+    # A generic two-column table may consist entirely of hash-prefixed IDs.
+    # Prefer a non-comment BED row for detection when one is present.
+    hash_sizes = False
     with _open(path) as src:
         for line in src:
-            if not line.strip() or line.lstrip().startswith("#"):
+            if not line.strip():
+                continue
+            if line.lstrip().startswith("#"):
+                if len(line.split()) == 2:
+                    hash_sizes = True
                 continue
             if line.startswith(">"):
                 return _read_fasta_records(path)
             if len(line.split()) >= 3:
                 return _read_bed_records(path)
             return _read_fai_records(path)
+    if hash_sizes:
+        return _read_fai_records(path)
     raise ValueError(f"Cannot detect input format for {path}; use FASTA, .fai, or BED")
 
 

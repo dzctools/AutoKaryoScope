@@ -14,7 +14,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from .asa import (METHODS, SEARCH_METHODS, FILTER_METHODS, BUDGET_METHODS, SYNTENY_GUIDED, RETENTION_METHODS, canonical_asa_method,
-                  run_asa, ensure_alignment_ids, _retention, _stage)
+                  run_asa, ensure_alignment_ids, information_metrics, _retention, _stage)
 from .config import load_user_config, write_config_template
 from .fasta import auto_min_chr_len_for_records, filter_records_by_length, is_fasta_input, read_fasta_records
 from .filters import (
@@ -22,6 +22,7 @@ from .filters import (
     apply_filter_params,
     chr_block_count_rows,
     clone_args_with_target,
+    cleanup_by_adjacent_pair,
     filter_blocks_by_dominant_chr_pairs_with_report,
     filter_blocks_by_pair_aln,
     filter_blocks_by_pair_count,
@@ -29,7 +30,7 @@ from .filters import (
     interval_union_length,
     filter_non_dominant_noise_by_dominant_pairs,
     keep_top_blocks_by_max_bottom,
-    prune_chr_partners_by_block_count,
+    prune_chr_partners,
     apply_drawing_caps,
 )
 from .html_builder import build_html
@@ -291,7 +292,7 @@ def process_adjacent_pair(
                 "max_bottom_per_top": 0,
             }
             initial_before_prune = apply_filter_params(pair_raw_blocks, initial_params_for_report)
-            initial_after_prune, initial_dropped_tmp, initial_partner_report_tmp = prune_chr_partners_by_block_count(
+            initial_after_prune, initial_dropped_tmp, initial_partner_report_tmp = prune_chr_partners(
                 initial_before_prune,
                 max_partners=args.max_partners_per_chr,
                 mode=args.partner_cap_mode,
@@ -307,7 +308,7 @@ def process_adjacent_pair(
                     initial_chr_block_count_rows.append(r)
 
             tune_args = clone_args_with_target(args, pair_target_blocks)
-            tune_args.seed = getattr(args, "seed", 0) + i
+            tune_args.seed = getattr(args, "seed", 0)
             tune_args.asa_min_block_explicit = bool(
                 getattr(args, "asa_min_block_explicit", False))
             tune_args.asa_min_block_source = getattr(args, "asa_min_block_source", "default")
@@ -386,6 +387,7 @@ def process_adjacent_pair(
             blocks_this_preset = keep_top_blocks_by_max_bottom(blocks_this_preset, args.max_bottom_per_top)
 
             best_params_this = {
+                "asa_method": "manual",
                 "min_block": args.min_block,
                 "min_identity": args.min_identity,
                 "min_mapq": args.min_mapq,
@@ -397,7 +399,12 @@ def process_adjacent_pair(
             manual_metrics = preset_coverage_metrics(blocks_this_preset, records_kept[i], records_kept[i + 1])
             best_score_this = manual_metrics["mean_union_fill"]
             best_cov_this = manual_metrics["matched_chromosome_fraction"]
-            best_params_this["score_kind"] = "mean_union_fill_common_inventory"
+            best_params_this.update(
+                score_kind="mean_union_fill_common_inventory",
+                target_blocks=pair_target_blocks,
+                block_target_reached=int(pair_target_blocks > 0 and len(blocks_this_preset) >= pair_target_blocks),
+                information_metrics=information_metrics(
+                    [dict(b, **b["_asa_display"]) for b in blocks_this_preset]))
             dropped_partner_blocks_this = []
             partner_report_this = []
             before_prune_blocks_this = blocks_this_preset
@@ -424,7 +431,7 @@ def process_adjacent_pair(
             "dominant_chr_pair_keys": best_params_this.get("dominant_chr_pair_keys", []),
             "dominant_chr_pair_records": best_params_this.get("dominant_chr_pair_records", []),
             "target_blocks": pair_target_blocks,
-            "target_reached": int(best_params_this.get("target_reached", len(blocks_this_preset) >= pair_target_blocks)),
+            "target_reached": int(best_params_this.get("target_reached", pair_target_blocks > 0 and len(blocks_this_preset) >= pair_target_blocks)),
             "selected": False,
             "preset_metrics": preset_coverage_metrics(backbone, records_kept[i], records_kept[i + 1]),
         }
@@ -436,7 +443,7 @@ def process_adjacent_pair(
             f"pair={i} preset={preset_now} "
             f"blocks={len(blocks_this_preset):,} "
             f"pair_target={pair_target_blocks:,} "
-            f"target_reached={int(best_params_this.get('target_reached', len(blocks_this_preset) >= pair_target_blocks))} "
+            f"target_reached={int(best_params_this.get('target_reached', pair_target_blocks > 0 and len(blocks_this_preset) >= pair_target_blocks))} "
             f"chr_fill_mean={best_params_this.get('chr_fill_mean', '')} "
             f"chr_fill_pass_fraction={best_params_this.get('chr_fill_pass_fraction', '')} "
             f"score={best_score_this:.6f} "
@@ -550,6 +557,9 @@ def resolve_filter(parser, args, explicit, config):
             chosen.discard("filter_method")
     if {"filter_method", "asa_method"} <= chosen:
         parser.error("Choose one selector: --filter-method or --asa-method")
+    if {"asa_method", "auto_tune_paf"} <= chosen and not args.auto_tune_paf:
+        parser.error("--asa-method conflicts with --no-auto-tune-paf. "
+                     "Choose an automatic method or manual filtering in this configuration layer.")
     if "filter_method" in chosen:
         method = args.filter_method
         if "auto_tune_paf" in chosen and args.auto_tune_paf != (method != "manual"):
@@ -562,7 +572,7 @@ def resolve_filter(parser, args, explicit, config):
         method = "asa"
     args.filter_method = "asa" if method == SYNTENY_GUIDED else method
     args.auto_tune_paf = method != "manual"
-    args.asa_method = SYNTENY_GUIDED if method in ("asa", "manual") else method
+    args.asa_method = None if method == "manual" else SYNTENY_GUIDED if method == "asa" else method
     supplied = explicit | set(config)
     if not 0 <= args.min_reduction <= 1:
         parser.error("--min-reduction must be a fraction in [0, 1]")
@@ -682,7 +692,7 @@ def main():
     parser.add_argument("--min-pair-aln", type=int, default=10_000_000,
                         help="Manual minimum summed alignment length per chromosome pair (bp), default 10000000; initial diagnostic only under ASA.")
     parser.add_argument("--min-pair-blocks", type=int, default=0, help="Manual minimum pair count. Diagnostic only under ASA.")
-    parser.add_argument("--max-bottom-per-top", type=int, default=0, help="Manual partner limit. Not used by ASA.")
+    parser.add_argument("--max-bottom-per-top", type=int, default=0, help="Manual lower-partner limit by the smaller endpoint union span. Not used by ASA.")
     parser.add_argument("--max-blocks", type=int, default=0,
                         help="Hard plot-wide cap after per-pair filtering and other caps. 0 disables it.")
     parser.add_argument("-block", "--block", dest="block", action="store_true", default=True,
@@ -695,14 +705,15 @@ def main():
                         help="On overflow, use rc19 length order (default) or prioritize sequence representatives and paired coverage.")
 
     # Auto-tuning for PAF post-processing
-    parser.add_argument("--auto-tune-paf", dest="auto_tune_paf", action="store_true", default=True,
+    automatic_switch = parser.add_mutually_exclusive_group()
+    automatic_switch.add_argument("--auto-tune-paf", dest="auto_tune_paf", action="store_true", default=True,
                         help="Use skeleton-guided adaptive filtering and partner-cap pruning. Enabled by default.")
     parser.add_argument("--filter-method", choices=FILTER_METHODS, default="asa",
                         help="Filtering before drawing. asa = synteny-guided (default). greedy, random and coordinate change threshold search. ml fits two clusters per comparison. coverage-greedy uses paired costs without clustering. manual applies fixed cutoffs. none keeps all admitted rows.")
     parser.add_argument("--min-reduction", type=float, default=.20,
                         help="ml or coverage-greedy. Desired record reduction before drawing, fraction 0–1 (default 0.20). Evidence limits take precedence.")
     parser.add_argument("--protection", choices=("balanced", "strict", "target-first"), default="balanced",
-                        help="ml or coverage-greedy. Guard each endpoint, trusted directions and independent minority orientation hits. strict also locks all conventional local candidates. ml target-first may violate 95% retention and fall back to unclustered costs.")
+                        help="ml or coverage-greedy. Guard each endpoint, trusted directions and independent minority orientation hits. strict also locks all conventional local candidates. ml target-first may violate 95%% retention and fall back to unclustered costs.")
     parser.add_argument("--asa-method", type=canonical_asa_method, choices=METHODS, default=SYNTENY_GUIDED,
                         help="ASA filtering method. synteny-guided (default) uses the synteny skeleton and annealing. Trusted independent exact alignments can bypass adaptive thresholds, but not explicit admission, partner limits, weak-pair cleanup or drawing caps. Experimental information-constrained protects independent alignments and enforces retention thresholds. synteny-constrained adds a dominant-pair skeleton proposal under the same constraints.")
     parser.add_argument("--guided-local-recovery", nargs="?", const="combined", default="off",
@@ -713,8 +724,8 @@ def main():
     parser.add_argument("--asa-pair-support", type=float, default=.10,
                         help="Experimental partner support fraction in [0,1]; exclusive projected information also protects a pair.")
     parser.add_argument("--seed", type=int, default=0,
-                        help="Reproducible optimizer random seed; adjacent pair i uses seed+i. Default: 0.")
-    parser.add_argument("--no-auto-tune-paf", dest="auto_tune_paf", action="store_false",
+                        help="Each comparison starts its own optimizer with this seed, independent of list position. Default: 0.")
+    automatic_switch.add_argument("--no-auto-tune-paf", dest="auto_tune_paf", action="store_false",
                         help="Disable automatic PAF post-filter tuning and use manual filter values.")
     parser.add_argument("--target-blocks", type=int, default=0,
                         help="Plot-wide target with --cap-to-target-blocks. Zero disables this cap.")
@@ -747,7 +758,7 @@ def main():
     parser.add_argument("--weak-pair-ratio", type=float, default=0.05,
                         help="Drop chr-pairs whose aligned length is < this fraction of the dominant partner. Default: 0.05.")
     parser.add_argument("--max-partners-per-chr", type=int, default=4,
-                        help="Count-based partner cap (default 4). Zero disables partner ranking, including during weak-pair cleanup. Constrained ASA uses support-based protection instead.")
+                        help="Partner cap (default 4) ranked by the smaller of the two endpoint union spans, then sequence name. Zero disables this cap, including during weak-pair cleanup. Constrained ASA uses support-based protection instead.")
     parser.add_argument("--min-weak-pair-blocks", type=int, default=2,
                         help="Minimum block count retained for a chr-pair during clean-mode filtering. Default: 2.")
     parser.add_argument("--cap-to-target-blocks", dest="cap_to_target_blocks", action="store_true", default=False,
@@ -787,7 +798,7 @@ def main():
 
     parser.add_argument("--width", type=int, default=3500)
     parser.add_argument("--height", type=int, default=0,
-                        help="SVG height. 0 means auto based on number of genomes.")
+                        help="SVG height. 0 means auto. Small values expand to fit the rows and scale.")
     parser.add_argument("--margin-left", type=int, default=None,
                         help="Left margin in pixels. Default auto-expands from the longest genome label.")
     parser.add_argument("--margin-right", type=int, default=70)
@@ -856,6 +867,8 @@ def main():
         # A CLI list replaces its JSON default (argparse append normally merges both).
         parser.set_defaults(**{k: v for k, v in config_parameters.items() if k not in explicit})
     args = parser.parse_args()
+    selector_requests = {name: getattr(args, name) for name in
+                         ("filter_method", "asa_method", "auto_tune_paf")}
     resolve_filter(parser, args, explicit, config_parameters)
     if args.guided_local_recovery not in ("off", "backbone", "projection", "path", "combined"):
         parser.error("Invalid --guided-local-recovery mode")
@@ -919,7 +932,7 @@ def main():
         print("[warning] --block-limit is inactive without --block.", file=sys.stderr)
     args.color_config = user_config.get("colors", {})
     effective_configuration = describe(parser, args, base_defaults, config_parameters,
-                                       sys.argv[1:], optimizer_metadata)
+                                       sys.argv[1:], optimizer_metadata, selector_requests=selector_requests)
     if args.explain_config or args.print_effective_config:
         if args.explain_config and args.print_effective_config:
             parser.error("Choose --explain-config or --print-effective-config for one inspection format")
@@ -1019,7 +1032,7 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
     imported_sv = load_files(args.sv_caller_file, labels, records_all, args.sv_caller_file_format) if args.sv_caller_file else None
     run_manifest.update(
         configuration=effective_configuration,
-        seed_rule="adjacent pair i uses seed+i", genomes=[
+        seed_rule="each adjacent pair independently starts with the supplied seed", genomes=[
             dict(label=label, path=str(path), sequences=len(records),
                  sequence_table_sha256=hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest(),
                  checksum_scope="sequence identifiers and declared lengths, not FASTA bases")
@@ -1257,12 +1270,13 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
         print(f"[all blocks after manual filters] {len(all_blocks):,}", file=sys.stderr)
 
     postprocess_trace = []
+    clean_info = final_noise_info = {"status": "skipped", "per_pair_status": {}}
     before_weak_clean = list(all_blocks)
     dropped_chr_pairs = []
     if args.clean_weak_pairs and (not args.auto_tune_paf or args.asa_method in SEARCH_METHODS):
         before_clean = len(all_blocks)
-        all_blocks, dropped_chr_pairs, clean_info = filter_blocks_by_dominant_chr_pairs_with_report(
-            all_blocks,
+        all_blocks, dropped_chr_pairs, clean_info = cleanup_by_adjacent_pair(
+            all_blocks, filter_blocks_by_dominant_chr_pairs_with_report,
             weak_pair_ratio=args.weak_pair_ratio,
             max_partners_per_chr=args.max_partners_per_chr,
             min_pair_blocks=args.min_weak_pair_blocks,
@@ -1283,7 +1297,7 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
         print("[dominant-pair clean] disabled", file=sys.stderr)
 
     weak_stage = _stage(before_weak_clean, all_blocks, "weak_pair_cleanup", reason="dominant_pair_weak_link", seed=args.seed)
-    weak_stage["status"] = "applied" if args.clean_weak_pairs and (not args.auto_tune_paf or args.asa_method in SEARCH_METHODS) else "skipped"
+    weak_stage.update(status=clean_info["status"], per_pair_status=clean_info["per_pair_status"])
     postprocess_trace.append(weak_stage)
     protected_ids = {aid for p in pair_filter_params.values()
                      for aid in p.get("local_protection", {}).get("protected_alignment_ids", [])}
@@ -1296,8 +1310,8 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
     before_final_noise_blocks = list(all_blocks)
     if args.final_noise_filter and (not args.auto_tune_paf or args.asa_method in SEARCH_METHODS):
         before_final_noise = len(all_blocks)
-        all_blocks, final_noise_rows, final_noise_info = filter_non_dominant_noise_by_dominant_pairs(
-            all_blocks,
+        all_blocks, final_noise_rows, final_noise_info = cleanup_by_adjacent_pair(
+            all_blocks, filter_non_dominant_noise_by_dominant_pairs,
             dominant_chr_pair_keys=all_dominant_chr_pair_keys,
             pair_params=pair_filter_params, protected_ids=protected_ids, recovered_ids=recovered_ids,
             continuity_gap_bp=args.final_noise_continuity_gap,
@@ -1320,7 +1334,7 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
         print("[final noise filter] disabled", file=sys.stderr)
 
     noise_stage = _stage(before_final_noise_blocks, all_blocks, "final_noise_cleanup", reason="dominant_pair_noise", seed=args.seed)
-    noise_stage["status"] = "applied" if args.final_noise_filter and (not args.auto_tune_paf or args.asa_method in SEARCH_METHODS) else "skipped"
+    noise_stage.update(status=final_noise_info["status"], per_pair_status=final_noise_info["per_pair_status"])
     postprocess_trace.append(noise_stage)
     from .autotune import evaluate_final_metrics
     for stage, before_stage, after_stage in ((weak_stage, before_weak_clean, before_final_noise_blocks),
@@ -1340,7 +1354,7 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
             stage["scores_before_by_pair"][str(pair_index)] = a_score
             stage["scores_after_by_pair"][str(pair_index)] = z_score
             stage["score_changes_by_pair"][str(pair_index)] = z_score - a_score if a_score is not None and z_score is not None else None
-    (outdir / f"{prefix}.asa_postprocess_trace.json").write_text(json.dumps(dict(method=args.asa_method, stages=postprocess_trace), indent=2) + "\n")
+    (outdir / f"{prefix}.asa_postprocess_trace.json").write_text(json.dumps(dict(method=args.asa_method if args.auto_tune_paf else "manual", stages=postprocess_trace), indent=2) + "\n")
 
     # Constrained ASA is evaluated before any explicit drawing cap.
     before_drawing_cap = list(all_blocks)
@@ -1352,7 +1366,7 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
           f"adjacent_pair_coverage={pair_cov_drawn:.4f} pair_counts={pair_counts_drawn}", file=sys.stderr)
 
     summary = write_drawing_summary(summary_tsv, before_drawing_cap, all_blocks,
-                                    protected_ids, args, n)
+                                    protected_ids, args, n, pair_parameters=pair_filter_params)
     run_manifest["drawing"] = dict(strategy=args.block_strategy, pairs=summary,
                                    all_filtered=full_blocks_tsv.name, drawn=blocks_tsv.name,
                                    summary=summary_tsv.name)
@@ -1403,6 +1417,11 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
                                                      retention_baseline="post_explicit_min_block_admission"
                                                      if admission.get("stage") == "explicit_user_min_block_admission"
                                                      else "asa_input")
+            if args.asa_method in BUDGET_METHODS:
+                k_ids = set(policy["candidate_alignment_ids"])
+                drawing_by_pair[str(pair_index)].update(
+                    retained_K_count=len(k_ids & available), drawn_K_count=len(k_ids & shown),
+                    budget_lock_count=len(local_ids), proxy_lock_count=policy["proxy_lock_count"])
             if "local_recovery" in parameters:
                 extra = set(parameters["local_recovery"]["added_alignment_ids"])
                 drawing_by_pair[str(pair_index)].update(
@@ -1486,12 +1505,14 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
             print(f"[warning] --turn names not found in row {i} ({labels[i]}): {','.join(missing)}", file=sys.stderr)
         clean_turns.append(requested & valid)
 
-    if args.height and args.height > 0:
-        height = args.height
-    else:
-        height = args.top_y + args.row_gap * (n - 1) + 170
-
     row_ys = [args.top_y + i * args.row_gap for i in range(n)]
+    # Reserve space below the last chromosome for SV markers and the scale.
+    # The browser adds any annotation lanes and legends separately.
+    minimum_height = row_ys[-1] + max(170, (args.bar_height + 1) // 2 + 158)
+    height = max(args.height, minimum_height)
+    if args.height and args.height < minimum_height:
+        print(f"[warning] --height increased from {args.height} to {height} "
+              "to fit chromosomes, markers and the scale", file=sys.stderr)
     # An explicit display orientation takes precedence over automatic turns.
     auto_turn_actions = []
     if not args.turn.strip():
@@ -1519,11 +1540,14 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
              for path, label, genome in zip(genome_paths, labels, genomes)], outdir, prefix)
         run_manifest["easycen_output"] = str(automatic_annotation.parent)
     overlay = load_and_report(annotation_path or automatic_annotation, genomes, all_blocks, outdir / prefix)
+    if args.centromere_matrices and not (overlay and overlay["regions"]):
+        print("[warning] --centromere-matrices was not used because no centromere regions were selected.",
+              file=sys.stderr)
     if overlay and overlay["regions"]:
         if args.centromere_matrices:
             from .centromere_moddotplot import native_self_matrices, split_imported_matrices
             imported = json.loads(Path(args.centromere_matrices).read_text(encoding="utf-8"))
-            matrices, missing_regions = split_imported_matrices(imported, overlay["regions"])
+            matrices, missing_regions = split_imported_matrices(imported, overlay["regions"], genomes=genomes)
             if missing_regions:
                 matrices.extend(native_self_matrices(
                     html_file, missing_regions, dict(zip(labels, genome_paths))))
@@ -1554,6 +1578,7 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
         centromeres=overlay,
         feature_tracks=load_feature_tracks(args.feature_bed, genomes) if args.feature_bed else None,
         chromosome_order=args.order,
+        drawing_summary=summary,
     )
 
     if args.region_manifest:
@@ -1567,6 +1592,19 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
     external_table = run_external_callers(callers, caller_exes, genome_paths, labels, caller_inputs, args, outdir / prefix, records_all=records_all)
     if external_table is not None:
         external_sv = load_files([str(external_table)], labels, records_all, "tsv")
+        runs = json.loads(external_table.with_name("runs.json").read_text())
+        fields = ("caller", "pair", "status", "calls", "input_records",
+                  "skipped_reference_genotype", "skipped_min_size")
+        source = external_sv["sources"][0]
+        source["runs"] = [{k: r[k] for k in fields if k in r} for r in runs]
+        if not source["count"]:
+            source["status"] = "no_normalized_calls"
+        for run in runs:
+            print(f"[SV adapter] pair={run['pair']} caller={run['caller']} "
+                  f"native_rows={run['input_records']} calls={run['calls']} "
+                  f"skipped_min_size={run.get('skipped_min_size', 0)} "
+                  f"skipped_reference_genotype={run.get('skipped_reference_genotype', 0)}",
+                  file=sys.stderr)
         if imported_sv is None:
             imported_sv = external_sv
         else:
@@ -1586,6 +1624,13 @@ def _run(args, effective_configuration, outdir, prefix, run_manifest):
     run_manifest["sv"] = dict(status="external" if imported_sv is not None else "disabled",
                               callers=list(callers), files=args.sv_caller_file,
                               event_count=len(imported_sv["events"]) if imported_sv is not None else None)
+    if imported_sv is not None:
+        sources = imported_sv["sources"]
+        run_manifest["sv"]["sources"] = sources
+        for source in sources:
+            print(f"[SV source {source['index']}] {source['status']} "
+                  f"input_records={source['input_records']} events={source['count']} "
+                  f"hidden_by_status={source['hidden_by_status']}", file=sys.stderr)
     run_manifest["selected_pafs"] = list(map(str, paf_files))
     record_resolution(effective_configuration, "resolved_after_rendering",
                       drawing=run_manifest["drawing"],

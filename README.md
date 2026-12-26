@@ -14,39 +14,41 @@
 
 **Chromosome-scale comparisons, in an interactive view.**
 
-AutoKaryoScope is a Python toolkit for drawing pairwise and multi-genome synteny maps from genome FASTA/FAI/BED records and PAF alignments. Explore chromosome correspondences, inspect rearrangement-like patterns, and compare T2T and non-T2T assemblies.
+AutoKaryoScope (AutoKyS) compares two or more chromosome assemblies. It filters alignments between adjacent genomes, draws interactive synteny maps and local regions, and can overlay centromeres and structural variants from external callers. A reverse alignment shows orientation; it does not by itself establish an inversion.
 
 | Compare | Inspect | Export |
 | :--- | :--- | :--- |
 | Two or more ordered assemblies | Focus regions and reverse chromosome orientation | SVG, PNG and PDF |
 | Reuse PAF or align FASTA with minimap2 | Inspect alignment coordinates and SV-colored links | Interactive HTML and tabular reports |
 
-[**Release v1.3.0rc21**](https://github.com/dzctools/AutoKaryoScope/releases/tag/v1.3.0rc21) | [User guide](docs/usage.md) | [中文使用说明](docs/使用说明.md) | [Changes](docs/changes.md)
+[**Release v1.3.0rc24**](https://github.com/dzctools/AutoKaryoScope/releases/tag/v1.3.0rc24) | [User guide](docs/usage.md) | [中文使用说明](docs/使用说明.md) | [Changes](docs/changes.md)
 
-**Upgrading from rc19?** Filtering still defaults to guided annealing (`--filter-method asa`). The viewer now shows up to **10,000 blocks per adjacent pair**, longest first. Use `--no-block` for the former uncapped default. The full post-filter table is saved separately from the plotted subset.
+**What changed since rc21?** Guided ASA still runs by default, and the viewer still draws up to 10,000 blocks per adjacent pair. Partner ranking, cleanup and input validation have changed, so the retained rows can differ. rc24 fits crowded chromosome rows within the plot and preserves sequence names starting with `#` in indexes, size tables and regional PAFs. **Regenerate HTML from your original inputs** to apply these fixes.
 
 ## Quick Start
 
 Use Python 3.10 or newer (3.12 recommended). The source includes small example inputs and the `AutoKyS20` shortcut.
 
 ```bash
-git clone --depth 1 --branch v1.3.0rc21 https://github.com/dzctools/AutoKaryoScope.git
+git clone --depth 1 --branch v1.3.0rc24 https://github.com/dzctools/AutoKaryoScope.git
 cd AutoKaryoScope
 python -m pip install ".[plots]"
 AutoKaryoScope --version
 ```
 
-Alternatively, from the source directory run `conda env create -f environment.yml` and `conda activate autokys`. This also installs minimap2. The [wheel](https://github.com/dzctools/AutoKaryoScope/releases/download/v1.3.0rc21/autokaryoscope-1.3.0rc21-py3-none-any.whl) installs the standard command, without the source examples or shortcut.
+Alternatively, from the source directory run `conda env create -f environment.yml` and `conda activate autokys`. This also installs minimap2. The [wheel](https://github.com/dzctools/AutoKaryoScope/releases/download/v1.3.0rc24/autokaryoscope-1.3.0rc24-py3-none-any.whl) installs the standard command, without the source examples or shortcut.
 
 ### Try the bundled example
 
 ```bash
-AutoKaryoScope examples/A.fai examples/B.fai --pafs examples/AB.paf \
-  --filter-method synteny-constrained --sv-caller-file examples/events.tsv \
-  --block-limit 2 --prefix demo -o demo
+AutoKaryoScope examples/A.fai examples/B.fai --genome-labels A,B --pafs examples/AB.paf \
+  --sv-caller-file examples/events.tsv --sv-caller-file examples/calls.vcf \
+  --prefix overview --title "Synthetic example of imported structural variants" -o demo
 ```
 
-Open `demo/demo.multi_synteny.html`. The example draws two long ribbons. The imported event is still listed under **Records**. No aligner or external SV caller is needed. From a source checkout, you can use `python AutoKaryoScope.py` in place of `AutoKaryoScope`.
+Open `demo/overview.multi_synteny.html`. The three ribbons show alignments. **Records** lists two synthetic events imported from files: a two-sided inversion and a reference-only deletion. Neither was inferred from the ribbons. Omit both `--sv-caller-file` options for synteny alone. This example needs no external tools.
+
+From source, replace `AutoKaryoScope` with `python AutoKaryoScope.py`. For a local window, run `AutoKaryoScope region --manifest examples/region.json -o window.html`.
 
 ### Compare your assemblies
 
@@ -63,13 +65,13 @@ AutoKaryoScope --genomes genome1.fa genome2.fa genome3.fa genome4.fa \
   --block-limit 8000 --prefix four_genomes -o four
 ```
 
-Supply one PAF per adjacent pair, with the **earlier assembly as target** and the later one as query. With existing PAFs, FASTA, FAI or [BED chromosome sizes](docs/usage.md#inputs) are accepted. For assemblies with short scaffolds, review `--min-chr-len` (default 3,000,000 bp) before adjusting alignment filters.
+Supply one PAF per adjacent pair, with the **earlier assembly as target** and the later one as query. With existing PAFs, use FASTA, FAI, two-column `.sizes` or [BED chromosome sizes](docs/usage.md#inputs). For IDs such as `#chrB`, use FASTA or tab-separated FAI/size tables, not BED. Every nonblank PAF line must be a record. For assemblies with short scaffolds, review `--min-chr-len` (default 3,000,000 bp) before adjusting alignment filters.
 
 ## Parameters
 
 ### Choose a filter
 
-Use one `--filter-method` value. The legacy `--asa-method` selector still works; do not set both on the same command line or in the same JSON configuration.
+Use one `--filter-method` value. The legacy `--asa-method` selector still works; do not set both on the same command line or in the same JSON configuration. Do not combine automatic filtering with `--no-auto-tune-paf`.
 
 | Goal | `--filter-method` | What it does |
 | --- | --- | --- |
@@ -80,6 +82,8 @@ Use one `--filter-method` value. The legacy `--asa-method` selector still works;
 | Compare search strategies | `greedy`, `random`, `coordinate` | Changes the threshold search, not the drawing strategy. |
 | Apply fixed cutoffs | `manual` | Uses manual thresholds such as `--min-identity` and `--min-mapq`. |
 | Inspect all admitted rows | `none` | Skips filtering and cleanup, including deduplication. Drawing caps still apply. |
+
+**Guided ASA defaults:** each adjacent comparison starts independently with `--seed 0`. With `--max-partners-per-chr 4 --partner-cap-mode both`, each chromosome must rank among the other's top four partners. Ranking uses the smaller of the two merged alignment spans (union length on each axis), not block count. To inspect excluded partners, compare a separate run with `--max-partners-per-chr 0`. This can also admit weak matches. See [partner ranking](docs/usage.md#short-scaffolds-and-chromosome-partners).
 
 Sequence selection and an explicit `--min-block` apply before automatic filtering. For guided ASA, [experimental local recovery](docs/usage.md#experimental-local-recovery) is off by default. Additional alignments can include false matches.
 
@@ -113,6 +117,8 @@ Only `coverage-greedy` and `ml` use `--min-reduction` (default 0.20) and `--prot
 | `--max-blocks N` | Limit the whole plot across pairs. Zero disables this limit. |
 | `--no-block --no-cap-to-target-blocks --max-blocks 0` | Clear all drawing caps, including those set in JSON. |
 
+For crowded rows, `--gap-ratio 0` allows neighboring bars to touch. Increase `--width` to inspect very short sequences. The toolbar flags reduced spacing and subpixel bars. See [layout checks and SVG metadata](docs/usage.md#checking-the-result).
+
 To reproduce rc19's explicit `-block` budget, use `--block-limit 5000 --block-strategy length`. Large uncapped views may require more browser memory.
 
 ### Centromeres and external SV calls
@@ -122,13 +128,19 @@ To reproduce rc19's explicit `-block` budget, use `--block-limit 5000 --block-st
 AutoKaryoScope ref.fa query.fa --centromeres -o predicted
 AutoKaryoScope ref.fa query.fa --centromeres candidates.tsv -o imported_centromeres
 
-# Run installed callers as separate layers, or import a completed result
+# Run installed callers as separate layers
+AutoKaryoScope ref.fa query.fa --sv-caller paftools --threads 8 -o paftools_run
 AutoKaryoScope ref.fa query.fa --sv-caller syri --sv-caller svim-asm -o called
+
+# Import completed calls without running a caller
+AutoKaryoScope ref.fa query.fa --sv-caller-file calls.vcf --sv-caller-file-format vcf -o imported
 AutoKaryoScope ref.fa query.fa --sv-caller-file variants.vcf \
   --sv-caller-file-format svim-asm-vcf -o imported_sv
 ```
 
 Omit `--centromeres` to skip centromere analysis. The bare flag requires EasyCen. See [TSV columns, matrices and linked files](docs/usage.md#local-analysis).
+
+Repeat `--sv-caller` to run multiple installed tools or `--sv-caller-file` to read multiple existing results. External callers need FASTA even when PAFs are supplied. The [12 adapters](docs/external-sv.md#validation-scope) have different test coverage. An empty overlay does not establish absence of variants.
 
 **Migrating from rc15:** native SV screening (`--detect-sv`, `--sv-mode`, `--sv-caller autokys`) and the `autokys-summary` importer are no longer supported. Reverse orientation alone is not an inversion call. See [external caller dependencies](docs/external-sv.md) and [SV import formats](docs/sv-import/README.md).
 
@@ -157,7 +169,7 @@ Use `AutoKaryoScope --help-all` for all options. See [the reporting guide](docs/
 
 ## Demo
 
-Two historical interactive HTML demos (generated before rc21) are included directly in this repository, so users can open them without downloading the large demo data package.
+Two historical interactive HTML demos (generated with earlier versions) are included directly in this repository, so users can open them without downloading the large demo data package.
 
 ### Demo 1: seal, sea lion, and walrus
 
@@ -214,4 +226,4 @@ GCF_008692025.1
 
 ## Citation
 
-If this tool is useful for your work, please cite or acknowledge AutoKaryoScope and include the GitHub repository link.
+Please acknowledge AutoKaryoScope and link to this repository. Report the software version, assemblies, filter method, seed, drawing limits and external caller versions.

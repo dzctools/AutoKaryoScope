@@ -13,8 +13,9 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .utils import open_maybe_gzip
+from .sv_validation import _vcf_fields, check_header, coordinate, fingerprint
 from .fasta import is_fasta_input, read_fasta_records
-from .paf import iter_paf_records, paf_role_matches, sequence_lengths
+from .paf import iter_paf_records, paf_role_matches, sequence_lengths, validate_paf_cigar
 from .assembly_callers import ASSEMBLY_CALLERS, EXECUTABLES, add_options, requests, run_pair
 
 
@@ -37,7 +38,7 @@ def add_caller_options(parser):
     parser.add_argument("--svim-asm-bin", default="svim-asm", help="SVIM-asm executable.")
     parser.add_argument("--sv-samtools", default="samtools", help="SAMtools executable for SVIM-asm.")
     parser.add_argument("--sv-alignment-preset", choices=("asm5", "asm10", "asm20"), default=None,
-                        help="SVIM-asm realignment preset (default: selected assembly preset, or asm5 for supplied PAF).")
+                        help="SVIM-asm and paftools realignment preset (default: selected assembly preset, or asm5 for supplied PAF).")
     parser.add_argument("--svim-asm-max-size", type=int, default=None,
                         help="Optional upstream max_sv_size override (bp); upstream default is 100000 bp.")
     add_options(parser)
@@ -95,11 +96,7 @@ def validate_syri_paf(path, reference=None, query=None, *, audit=None):
             cgs = [v[5:] for v in row["tags"] if v.startswith("cg:Z:")]
             if len(cgs) != 1 or not EQX_CIGAR.fullmatch(cgs[0]) or "=" not in cgs[0]:
                 raise ValueError(f"{context} requires one =/X CIGAR; regenerate with minimap2 -c --eqx. Do not substitute M with =.")
-            ops = [(int(n), op) for n, op in re.findall(r"([0-9]+)([=XID])", cgs[0])]
-            query_span = sum(n for n, op in ops if op in "=XI")
-            target_span = sum(n for n, op in ops if op in "=XD")
-            if query_span != row["qend"] - row["qstart"] or target_span != row["tend"] - row["tstart"]:
-                raise ValueError(f"{context}: CIGAR consumption disagrees with query/target coordinate spans")
+            validate_paf_cigar(row, context)
             if lengths is not None:
                 normal, reverse = paf_role_matches(row, *lengths)
                 if not normal:
@@ -121,13 +118,13 @@ def validate_syri_paf(path, reference=None, query=None, *, audit=None):
 
 
 def _syri_span(a, b):
-    if a in {"-", "."} or b in {"-", "."}:
+    if a in {"-", "."} and b in {"-", "."}:
         return "", ""
-    lo, hi = sorted((int(a), int(b)))
+    lo, hi = sorted((coordinate(a, "SyRI coordinate"), coordinate(b, "SyRI coordinate")))
     return lo - 1, hi
 
 
-def parse_syri(path, *, include_details=False):
+def parse_syri(path, *, include_details=False, audit=None, lengths=None):
     """Normalize syri.out spans and remove the padding from SyRI 1.8 indels."""
     with open_maybe_gzip(path, "rt") as src:
         recognized = False
@@ -137,16 +134,34 @@ def parse_syri(path, *, include_details=False):
             f = line.rstrip("\r\n").split("\t")
             if len(f) < 11:
                 raise ValueError(f"Malformed SyRI row in {path}:{lineno}")
+            if audit is not None:
+                audit["input_records"] += 1
             kind = f[10]
             if kind in SYRI_NON_EVENTS:
+                # SYN, alignment-detail and unaligned rows are counted, not imported.
+                if audit is not None:
+                    audit["skipped_non_event_rows"] = audit.get("skipped_non_event_rows", 0) + 1
+                    audit["coordinate_validation_scope"] = "event_rows_only"
                 recognized = True
                 continue
             if kind not in SYRI_EVENTS:
                 raise ValueError(f"Unsupported SyRI annotation {kind!r} in {path}:{lineno}")
             recognized = True
-            ref, query = _syri_span(f[1], f[2]), _syri_span(f[6], f[7])
+            try:
+                ref, query = _syri_span(f[1], f[2]), _syri_span(f[6], f[7])
+            except ValueError as exc:
+                raise ValueError(f"Invalid or incomplete SyRI coordinate in {path}:{lineno}") from exc
             if any(value != "" and value < 0 for value in (*ref, *query)):
                 raise ValueError(f"Invalid 1-based SyRI coordinate in {path}:{lineno}")
+            if lengths is not None:
+                for chrom, span, sizes in ((f[0], ref, lengths[0]), (f[5], query, lengths[1])):
+                    if span[0] != "" and (chrom not in sizes or span[1] > sizes[chrom]):
+                        raise ValueError(f"{path}:{lineno}: SyRI event outside assembly bounds for {chrom}")
+            if kind in {"INS", "DEL"}:
+                anchor, padded = (ref, query) if kind == "INS" else (query, ref)
+                if ((anchor[0] != "" and anchor[1] - anchor[0] != 1) or
+                        (padded[0] != "" and padded[1] - padded[0] <= 1)):
+                    raise ValueError(f"{path}:{lineno}: invalid SyRI {kind} anchor or padded span")
             reversed_query = "INV" in f[9]
             if kind == "INS":
                 anchor = ref[1]
@@ -278,13 +293,17 @@ def _svim_coordinates(kind, pos, ref, alt, end, svlen):
     return start, end, span, {}
 
 
-def parse_svim(path, *, include_details=False):
+def parse_svim(path, *, include_details=False, audit=None, lengths=None):
     with open_maybe_gzip(path, "rt") as src:
         header = None
         for lineno, line in enumerate(src, 1):
             if line.startswith("#CHROM\t"):
                 columns = line.rstrip("\r\n").split("\t")
-                if header is not None or columns[:8] != ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]:
+                try:
+                    check_header(columns)
+                except ValueError as exc:
+                    raise ValueError(f"SVIM-asm VCF {path}:{lineno}: {exc}") from exc
+                if header is not None:
                     raise ValueError(f"Invalid SVIM-asm VCF header in {path}:{lineno}")
                 header = columns
             if line.startswith("#") or not line.strip():
@@ -294,7 +313,13 @@ def parse_svim(path, *, include_details=False):
                 if not header or len(fields) != len(header):
                     raise ValueError("missing VCF header or inconsistent column count")
                 chrom, pos, name, ref, alt, _, filt, info = fields[:8]
-                tags = dict(tag.split("=", 1) for tag in info.split(";") if "=" in tag)
+                if audit is not None:
+                    audit["input_records"] += 1
+                pos = coordinate(pos, "POS")
+                if lengths is not None and (chrom not in lengths[0] or
+                                            pos + max(1, len(ref)) - 1 > lengths[0][chrom]):
+                    raise ValueError(f"SVIM-asm REF outside assembly bounds for {chrom}")
+                tags = _vcf_fields(filt, info)
                 kind = tags["SVTYPE"]
                 end = _optional_info_int(tags, "END")
                 svlen = _optional_info_int(tags, "SVLEN")
@@ -302,7 +327,8 @@ def parse_svim(path, *, include_details=False):
                 event = (kind, name, filt, chrom, start, stop, "", "", "")
                 if include_details:
                     native = dict(line=lineno, coordinate_system="SVIM-asm VCF",
-                                  chromosome=chrom, pos=int(pos), end=end, svlen=svlen,
+                                  chromosome=chrom, pos=pos, end=end, svlen=svlen,
+                                  record=dict(zip(header, fields)),
                                   allele_encoding=("breakend" if kind == "BND" else
                                                    "symbolic" if alt.startswith("<") else "sequence"),
                                   **extra)
@@ -343,10 +369,11 @@ def _run(argv, work, manifest, *, stdout="stdout.log", stdin=None):
         raise RuntimeError(f"{argv[0]} exited {proc.returncode}; see {work / 'stderr.log'}")
 
 
-def _call_pair(caller, ref, qry, paf, preset, args, exes, work, manifest):
+def _call_pair(caller, ref, qry, paf, preset, args, exes, work, manifest, *, lengths=None):
     manifest["commands"] = []
     if caller in ASSEMBLY_CALLERS:
-        return run_pair(caller, ref, qry, preset, args, exes, work, manifest, _run)
+        return run_pair(caller, ref, qry, preset, args, exes, work, manifest, _run,
+                        reference_lengths=lengths[0] if lengths else None)
     if caller == "syri":
         manifest["paf_validation"] = {}
         validate_syri_paf(paf, ref, qry, audit=manifest["paf_validation"])
@@ -394,7 +421,8 @@ def _call_pair(caller, ref, qry, paf, preset, args, exes, work, manifest):
     if not expected.is_file() or not expected.stat().st_size:
         raise RuntimeError(f"{caller} did not produce {expected.name}; see {work / 'stderr.log'}")
     manifest["native_output"] = str(expected)
-    return parser(expected, include_details=True)
+    manifest["input_records"] = 0
+    return parser(expected, include_details=True, audit=manifest, lengths=lengths)
 
 
 def run_external_callers(callers, exes, gen, labels, inputs, args, out_prefix, *, records_all=None):
@@ -438,14 +466,18 @@ def run_external_callers(callers, exes, gen, labels, inputs, args, out_prefix, *
                     if caller == "syri" and paf is None:
                         raise ValueError("No PAF selected by AutoKyS for this pair.")
                     count = 0
-                    for event in _call_pair(caller, gen[i], gen[i+1], paf, preset, args, exes, pair_dir, row):
-                        comparison = (labels[i], labels[i+1])
+                    comparison = (labels[i], labels[i+1])
+                    for event in _call_pair(caller, gen[i], gen[i+1], paf, preset, args, exes, pair_dir, row,
+                                            lengths=tuple(lengths[x] for x in comparison)):
                         fields = (i, *comparison, caller, *event)
                         normalized = dict(zip(FIELDS, fields))
                         _coordinate_sides(normalized, comparison, lengths)
                         _validate_remote(json.loads(normalized["native_coordinates_json"]), comparison, lengths)
                         writer.writerow(fields)
                         count += 1
+                    if "native_output" in row:
+                        files = [row["native_output"], *row.get("additional_native_outputs", ())]
+                        row["native_sha256"] = {Path(f).name: fingerprint(Path(f)) for f in files}
                     row.update(status="ok", calls=count)
                 except (OSError, ValueError, RuntimeError, KeyError, csv.Error, EOFError) as exc:
                     row.update(status="failed", error=str(exc))

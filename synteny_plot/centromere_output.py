@@ -29,12 +29,13 @@ def attach_easycen_statistics(root, regions):
             continue
         native = defaultdict(list)
         with bed.open(encoding="utf-8") as handle:
-            for line in handle:
+            for number, line in enumerate(handle, 1):
                 if not line.strip() or line.lstrip().startswith("#"):
                     continue
-                fields = line.split()
-                if len(fields) >= 3:
-                    native[fields[0]].append((int(fields[1]), int(fields[2])))
+                fields = line.rstrip("\r\n").split("\t") if "\t" in line else line.split()
+                if len(fields) < 3 or not all(v.isascii() and v.isdecimal() for v in fields[1:3]):
+                    raise ValueError(f"{bed}:{number}: invalid EasyCen BED coordinates")
+                native[fields[0]].append((int(fields[1]), int(fields[2])))
         metrics = defaultdict(list)
         with stats.open(encoding="utf-8-sig", newline="") as handle:
             for row in csv.DictReader(handle):

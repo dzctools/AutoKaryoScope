@@ -7,9 +7,10 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .complex_regions import _lines, build_region_data
-from .flank_anchors import clips, overlap
+from .complex_regions import build_region_data
+from .flank_anchors import checked_alignments, clips, overlap
 from .region_align import _window
+from .native_fasta import fresh_indexes
 
 
 def locations(r):
@@ -54,11 +55,8 @@ def complexity(seq):
 def aligned_anchors(paf, windows, orientation):
     """Check that local alignment independently recovers each of the expected flanks."""
     intervals=[[],[]]
-    for _,f in _lines(paf):
+    for _,f,cg in checked_alignments(paf):
         if f[4]!=orientation or not 20<=int(f[11])<255:
-            continue
-        cg=next((t[5:] for t in f[12:] if t.startswith("cg:Z:")),None)
-        if not cg:
             continue
         for side,(a,b) in enumerate(zip(windows[0]["anchors"],windows[1]["anchors"])):
             a=[p-windows[0]["start"] for p in a]
@@ -69,7 +67,7 @@ def aligned_anchors(paf, windows, orientation):
     return [max(v,default=0) for v in intervals]
 
 
-def realign(case, out, fasta, minimap, samtools, threads, timeout, max_window):
+def realign(case, out, fasta, minimap, samtools, threads, timeout, max_window, indexes=None):
     result=dict(case,status="error",ribbons=[])
     d=out/case["id"]
     d.mkdir()
@@ -83,7 +81,7 @@ def realign(case, out, fasta, minimap, samtools, threads, timeout, max_window):
         for w,letter in zip(ww,"UL"):
             row=dict(id=letter,label=w["species"].replace("_"," "),chrom=w["chrom"],
                      start=w["start"],end=w["end"],fasta=fasta[w["species"]])
-            seq=_window(row,d,samtools)
+            seq=_window(row,d,samtools,indexes)
             gaps.append(sum(1 for _ in re.finditer(b"N{100,}",seq)))
             for s,e in w["anchors"]:
                 values.append(complexity(seq[s-w["start"]:e-w["start"]]))
@@ -132,8 +130,9 @@ def main(argv=None):
     cases=plan(anchor)
     version=subprocess.check_output([a.minimap2,"--version"],text=True).strip()
     a.output.mkdir(parents=True)
-    with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        futures={pool.submit(realign,c,a.output,genome,a.minimap2,a.samtools,a.threads,a.timeout,a.max_window):c["id"]
+    paths = [genome[w["species"]] for c in cases for w in c["windows"]]
+    with fresh_indexes(paths, a.samtools, a.output) as indexes, ThreadPoolExecutor(max_workers=a.workers) as pool:
+        futures={pool.submit(realign,c,a.output,genome,a.minimap2,a.samtools,a.threads,a.timeout,a.max_window,indexes):c["id"]
                  for c in cases}
         from concurrent.futures import as_completed
         results={}

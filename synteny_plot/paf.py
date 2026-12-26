@@ -34,11 +34,81 @@ def sequence_lengths(lengths, context):
     return result
 
 
-def iter_paf_records(paf_file):
-    """Yield (line number, record), rejecting malformed rows before filtering."""
+def parse_paf_fields(parts, context, declared):
+    """Validate mandatory columns and recognized tag types, tracking axis lengths."""
     fields = ("qname", "qlen", "qstart", "qend", "strand", "tname", "tlen",
               "tstart", "tend", "nmatch", "alnlen", "mapq")
     numeric = ("qlen", "qstart", "qend", "tlen", "tstart", "tend", "nmatch", "alnlen", "mapq")
+    if len(parts) < 12:
+        raise ValueError(f"{context}: incomplete row; expected at least 12 columns")
+    row = dict(zip(fields, parts))
+    for field in numeric:
+        if not row[field].isascii() or not row[field].isdecimal():
+            raise ValueError(f"{context}: invalid unsigned integer in {field}: {row[field]!r}")
+        row[field] = int(row[field])
+    if row["strand"] not in {"+", "-"}:
+        raise ValueError(f"{context}: invalid strand {row['strand']!r}")
+    for axis in ("q", "t"):
+        name, length = row[axis + "name"], row[axis + "len"]
+        start, end = row[axis + "start"], row[axis + "end"]
+        if not name or name == "*" or length <= 0 or not 0 <= start < end <= length:
+            raise ValueError(f"{context}: invalid {axis} interval {name!r}:[{start},{end}); "
+                             f"require 0 <= start < end <= declared length {length}")
+        key = axis, name
+        if key in declared and declared[key] != length:
+            raise ValueError(f"{context}: inconsistent declared length for {axis} {name!r}: "
+                             f"{length} != {declared[key]}")
+        declared[key] = length
+    if row["alnlen"] <= 0 or not 0 <= row["nmatch"] <= row["alnlen"]:
+        raise ValueError(f"{context}: require 0 <= nmatch <= alnlen and alnlen > 0")
+    qspan = row["qend"] - row["qstart"]
+    tspan = row["tend"] - row["tstart"]
+    # Every match consumes one base on both axes. Every remaining
+    # alignment column uses at least one base. Skipped or ambiguous
+    # positions can decrease the reported count, never increase it.
+    if row["nmatch"] > min(qspan, tspan):
+        raise ValueError(f"{context}: nmatch exceeds a query or target interval")
+    if row["alnlen"] > qspan + tspan - row["nmatch"]:
+        raise ValueError(f"{context}: alnlen exceeds available bases after accounting for matches")
+    if not 0 <= row["mapq"] <= 255:
+        raise ValueError(f"{context}: MAPQ must be in 0..255")
+    row["tags"] = parts[12:]
+    seen = set()
+    for tag in row["tags"]:
+        key = tag[:3]
+        if tag[:2] in {"tp", "cg"} and key not in {"tp:", "cg:"}:
+            raise ValueError(f"{context}: malformed {tag[:2]} tag")
+        if key not in {"tp:", "cg:"}:
+            continue
+        if key in seen:
+            raise ValueError(f"{context}: duplicate {key[:2]} tag")
+        seen.add(key)
+        if key == "tp:" and tag not in {"tp:A:P", "tp:A:S", "tp:A:I", "tp:A:i"}:
+            raise ValueError(f"{context}: invalid placement tag {tag!r}")
+        if key == "cg:" and not tag.startswith("cg:Z:"):
+            raise ValueError(f"{context}: invalid cg tag type")
+    return row
+
+
+def validate_paf_cigar(row, context):
+    """Validate a supplied path before using it as exact evidence; allow no cg."""
+    from .asa import cigar_segments
+    cigar = next((t[5:] for t in row["tags"] if t.startswith("cg:Z:")), None)
+    if cigar is None:
+        return None
+    if not cigar or cigar.startswith("cg:Z:"):
+        raise ValueError(f"{context}: malformed cg:Z CIGAR")
+    block = dict(upperStart=row["tstart"], upperEnd=row["tend"], lowerStart=row["qstart"],
+                 lowerEnd=row["qend"], strand=row["strand"], alnLen=row["alnlen"])
+    try:
+        cigar_segments(block, cigar=cigar, paf_tags=row["tags"], paf_nmatch=row["nmatch"])
+    except ValueError as exc:
+        raise ValueError(f"{context}: {exc}") from exc
+    return cigar
+
+
+def iter_paf_records(paf_file):
+    """Yield (line number, record), rejecting malformed rows before filtering."""
     declared = {}
     with open_maybe_gzip(paf_file, "rt") as src:
         for lineno, line in enumerate(src, 1):
@@ -46,53 +116,7 @@ def iter_paf_records(paf_file):
                 continue
             context = f"PAF {paf_file}:{lineno}"
             parts = line.rstrip("\r\n").split("\t")
-            if len(parts) < 12:
-                raise ValueError(f"{context}: incomplete row; expected at least 12 columns")
-            row = dict(zip(fields, parts))
-            for field in numeric:
-                if not row[field].isascii() or not row[field].isdecimal():
-                    raise ValueError(f"{context}: invalid unsigned integer in {field}: {row[field]!r}")
-                row[field] = int(row[field])
-            if row["strand"] not in {"+", "-"}:
-                raise ValueError(f"{context}: invalid strand {row['strand']!r}")
-            for axis in ("q", "t"):
-                name, length = row[axis + "name"], row[axis + "len"]
-                start, end = row[axis + "start"], row[axis + "end"]
-                if not name or name == "*" or length <= 0 or not 0 <= start < end <= length:
-                    raise ValueError(f"{context}: invalid {axis} interval {name!r}:[{start},{end}); "
-                                     f"require 0 <= start < end <= declared length {length}")
-                key = axis, name
-                if key in declared and declared[key] != length:
-                    raise ValueError(f"{context}: inconsistent declared length for {axis} {name!r}: "
-                                     f"{length} != {declared[key]}")
-                declared[key] = length
-            if row["alnlen"] <= 0 or not 0 <= row["nmatch"] <= row["alnlen"]:
-                raise ValueError(f"{context}: require 0 <= nmatch <= alnlen and alnlen > 0")
-            qspan = row["qend"] - row["qstart"]
-            tspan = row["tend"] - row["tstart"]
-            # Every match consumes one base on both axes. Every remaining
-            # alignment column uses at least one base. Skipped or ambiguous
-            # positions can decrease the reported count, never increase it.
-            if row["nmatch"] > min(qspan, tspan):
-                raise ValueError(f"{context}: nmatch exceeds a query or target interval")
-            if row["alnlen"] > qspan + tspan - row["nmatch"]:
-                raise ValueError(f"{context}: alnlen exceeds available bases after accounting for matches")
-            if not 0 <= row["mapq"] <= 255:
-                raise ValueError(f"{context}: MAPQ must be in 0..255")
-            row["tags"] = parts[12:]
-            seen = set()
-            for tag in row["tags"]:
-                key = tag[:3]
-                if key not in {"tp:", "cg:"}:
-                    continue
-                if key in seen:
-                    raise ValueError(f"{context}: duplicate {key[:2]} tag")
-                seen.add(key)
-                if key == "tp:" and tag not in {"tp:A:P", "tp:A:S", "tp:A:I", "tp:A:i"}:
-                    raise ValueError(f"{context}: invalid placement tag {tag!r}")
-                if key == "cg:" and not tag.startswith("cg:Z:"):
-                    raise ValueError(f"{context}: invalid cg tag type")
-            yield lineno, row
+            yield lineno, parse_paf_fields(parts, context, declared)
 
 
 def paf_role_matches(row, reference_lengths, query_lengths):

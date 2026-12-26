@@ -121,6 +121,28 @@ def write_tsv(path, rows, fields):
                              for k,v in row.items()})
 
 
+def _resolve_repeat(feature, lengths):
+    """Prefer a literal ID. Only recover a legacy .fasta or chunk alias if unique."""
+    seq = feature["chr"]
+    if seq in lengths:
+        return normalise_chunk_feature(feature, lengths)
+    aliases = []
+    if seq + ".fasta" in lengths:
+        aliases.append(seq + ".fasta")
+    chunk = re.fullmatch(r"(.+)(_chunk\d+_\d+_\d+)", seq)
+    if chunk:
+        for chrom in (chunk[1], chunk[1] + ".fasta"):
+            if chrom in lengths:
+                aliases.append(chrom + chunk[2])
+    if not aliases:
+        return None
+    if len(aliases) != 1 or (chunk and aliases[0] != seq + ".fasta" and aliases[0] in lengths):
+        raise ValueError(f"Ambiguous TRF sequence alias {seq!r} at line {feature.get('line')}")
+    result = normalise_chunk_feature(dict(feature, chr=aliases[0]), lengths)
+    result.update(input_chr=seq, input_start=feature["start"], input_end=feature["end"])
+    return result
+
+
 def run_species(job):
     record, output, params = job
     species = record["species"]
@@ -137,12 +159,7 @@ def run_species(job):
     scanned=matched=unknown=0
     for f in iter_repeat_features(path,source="TRF",errors="raise"):
         scanned += 1
-        if f["chr"] not in lengths and f["chr"]+".fasta" in lengths:
-            f=dict(f,chr=f["chr"]+".fasta")
-        chunk=re.fullmatch(r"(.+)(_chunk\d+_\d+_\d+)",f["chr"])
-        if chunk and chunk[1] not in lengths and chunk[1]+".fasta" in lengths:
-            f=dict(f,chr=chunk[1]+".fasta"+chunk[2])
-        f=normalise_chunk_feature(f,lengths)
+        f = _resolve_repeat(f, lengths)
         if f is None:
             unknown += 1
             continue

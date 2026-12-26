@@ -51,9 +51,12 @@ def read_candidates(tool, path, species):
                 continue
             if tool == "quartet" and line.startswith("\t"):
                 continue  # Nested subTR monomer row, not a candidate interval.
-            f = line.split()
+            # A missing BED coordinate must not consume the next field.
+            f = line.rstrip("\r\n").split("\t") if "\t" in line and tool != "quartet" else line.split()
             try:
                 chrom, a, b = f[:3]
+                if not chrom.strip() or not all(v.isascii() and v.isdecimal() for v in (a, b)):
+                    raise ValueError("expected chromosome, start and end")
                 start, end = int(a), int(b)
                 if tool == "quartet":
                     if len(f) < 6 or int(f[3]) != end-start+1 or start < 1:

@@ -25,7 +25,8 @@ def link_overview(overview, region_name):
 def export_region(manifest, output, overview_name=None, mark=False):
     from .complex_view import render_region_html
     from .complex_multiplicity import mark_multimaps
-    data = build_region_data(Path(manifest))
+    input_audit = []
+    data = build_region_data(Path(manifest), input_audit=input_audit)
     if mark:
         data = mark_multimaps(data)
     page = render_region_html(data,overview_href=overview_name)
@@ -45,7 +46,7 @@ def export_region(manifest, output, overview_name=None, mark=False):
             w.writerow([json.dumps(link[name],separators=(",",":")) if name in link and
                         isinstance(link[name],(list,dict)) else link.get(name) for name in fields])
     with audit.open("x",encoding="utf-8") as handle:
-        json.dump({"title":data["title"],"rows":data["rows"],"stats":data["stats"],
+        json.dump({"inputs":input_audit,"title":data["title"],"rows":data["rows"],"stats":data["stats"],
                    "tracks":[{"row":t["row"],"name":t["name"],"source":t["source"],
                               "items":len(t["items"])} for t in data["tracks"]]},handle,indent=2)
         handle.write("\n")

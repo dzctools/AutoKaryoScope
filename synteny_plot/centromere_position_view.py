@@ -3,6 +3,14 @@
 MARKUP = r'''<section class="band" id="positionAudit" hidden><div class="tools"><h2>Candidate position check</h2><label>Span <select id="positionSpan"><option value="chromosome">Chromosome</option><option value="local">Candidate neighborhood</option></select></label><span id="positionSummary" class="fine"></span></div><div class="scroll"><svg id="positionPlot" xmlns="http://www.w3.org/2000/svg" aria-label="Whole-chromosome TRF union coverage and candidate positions"></svg></div><details><summary>Position evidence and thresholds</summary><pre id="positionEvidence"></pre></details></section>'''
 
 SCRIPT = r'''
+function positionComparison(r,c){
+  const comparisons=r.comparison||[];
+  const named=comparisons.filter(x=>x.referenceId!=null&&x.referenceId===c.id);
+  const same=x=>x.referenceStart===c.start&&x.referenceEnd===c.end;
+  // Do not fall back to another reference if an identifier contradicts its interval.
+  const matches=named.length?named.filter(same):comparisons.filter(x=>x.referenceId==null&&same(x));
+  return matches.length===1?matches[0]:null;
+}
 function drawPositionAudit(){
   const c=current(),r=(D.positionAudits||[]).find(x=>c&&x.species===c.species&&x.chr===c.chr),svg=$("positionPlot");
   $("positionAudit").hidden=!r;svg.replaceChildren();if(!r)return;
@@ -18,8 +26,8 @@ function drawPositionAudit(){
   const rows=[["EasyCen / other",refs,"#966995"],["TRF-density union",r.candidate?[{...r.candidate,id:r.candidateId,tool:"trf-density"}]:[],"#17887f"],["Original TRF sum",r.legacy?[r.legacy]:[],"#8e969d"]];
   rows.forEach(([name,regions,color],index)=>{const y=111+index*25;label(svg,8,y+11,name);svgNode(svg,"line",{x1:LEFT,x2:RIGHT,y1:y+7,y2:y+7,stroke:"#e3e7e9"});for(const region of regions){const a=Math.max(w.start,region.start),b=Math.min(w.end,region.end);if(b<=a)continue;const e=svgNode(svg,"rect",{x:X(w,a),y,width:Math.max(1,X(w,b)-X(w,a)),height:13,fill:color,stroke:region.id===c.id?"#1f2f3d":"none","stroke-width":2});bindRecord(e,{kind:name,chr:c.chr,...region,evidence:"Repeat-enrichment candidates, not functional centromere validation"});if(region.id&&byId.has(region.id)){e.addEventListener("click",()=>setCandidate(region.id));e.addEventListener("keydown",event=>{if(event.key==="Enter")setCandidate(region.id)})}}});
   svg.setAttribute("width",PLOT_W);svg.setAttribute("height",190);svg.setAttribute("viewBox",`0 0 ${PLOT_W} 190`);
-  const cmp=(r.comparison||[]).find(x=>x.referenceId===c.id)||(r.comparison||[])[0];
-  $("positionSummary").textContent=r.candidate?(cmp?"Overlap "+nf(cmp.overlapBp)+" bp | IoU "+nf(cmp.intersectionOverUnion*100)+"%":"Repeat-enrichment candidate") : "No TRF support";
+  const cmp=positionComparison(r,c);
+  $("positionSummary").textContent=r.candidate?(cmp?"Overlap "+nf(cmp.overlapBp)+" bp | IoU "+nf(cmp.intersectionOverUnion*100)+"%":"Repeat-enrichment candidate | No unique matching reference") : "No TRF support";
   if(r.touchesChromosomeEnd)$("positionSummary").textContent+=" | TRF peak touches chromosome end";
   $("positionEvidence").textContent=info({method:r.method,parameters:r.parameters,status:r.status,recordCount:r.recordCount,totalUnionBp:r.totalUnionBp,totalRecordBp:r.totalRecordBp,candidate:r.candidate,repeatComposition:r.repeatComposition,touchesChromosomeEnd:r.touchesChromosomeEnd,legacy:r.legacy,comparison:r.comparison,interpretation:r.interpretation});
 }

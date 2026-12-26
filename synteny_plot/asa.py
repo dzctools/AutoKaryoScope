@@ -14,9 +14,9 @@ import math
 import re
 
 from . import autotune
-from .filters import (_rank_chr_partner_pairs, collect_matched_chr_ids,
+from .filters import (PARTNER_RANK_FIELDS, PARTNER_RANK_METHOD, _rank_chr_partner_pairs, collect_matched_chr_ids,
                       apply_filter_params, filter_blocks_basic, interval_union_length,
-                      mapq_rank, placement_priority, prune_chr_partners_by_block_count)
+                      mapq_rank, placement_priority, prune_chr_partners)
 
 DEFAULT_RETENTION = .95
 DEFAULT_PAIR_SUPPORT = .10
@@ -43,10 +43,16 @@ def pair_key(b):
     return int(b["pair"]), str(b["upper"]), str(b["lower"])
 
 
-def _fingerprint(b):
+def _fingerprint(b, *, provenance=False):
     keys = ("pair", "upper", "lower", "upperStart", "upperEnd", "lowerStart", "lowerEnd",
             "strand", "alnLen", "identity", "mapq", "cigar", "cg", "_asa_segments", "pafType", "asaGeometry")
-    return hashlib.sha256(json.dumps({k: b[k] for k in keys if k in b}, sort_keys=True,
+    fields = {k: b[k] for k in keys if k in b}
+    if not provenance:
+        # Preserve pair-zero tie breaks even when the comparison is moved.
+        fields["pair"] = 0
+        if b.get("invalidCigarDigest"):
+            fields["invalidCigarDigest"] = b["invalidCigarDigest"]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True,
                                     separators=(",", ":")).encode()).hexdigest()[:24]
 
 
@@ -62,7 +68,7 @@ def ensure_alignment_ids(blocks):
         if named:
             identity = str(b["alignmentId"])
         else:
-            digest = _fingerprint(b)
+            digest = _fingerprint(b, provenance=True)
             counts[digest] += 1
             identity = str(b.get("alignmentId") or f"a{digest}.{counts[digest]}")
         if identity in used:
@@ -283,6 +289,7 @@ def information_metrics(blocks):
             exact_records += 1
     approximate_union = sum(proxies.values())
     return dict(exact_union_bp=exact_union, exact_paired_bp=exact_total,
+                exact_paired_to_union_ratio=exact_total / exact_union if exact_union else None,
                 exact_unstranded_union_bp=exact_union - intersections,
                 exact_unstranded_redundant_bp=exact_total - exact_union + intersections,
                 cross_direction_intersections_bp=intersections,
@@ -412,13 +419,8 @@ def partner_selection(blocks, support=DEFAULT_PAIR_SUPPORT, *, measure=informati
 
 
 def _annotate_partner_report(before, report, drops, support, *, fallback=False):
-    """Add descriptive count ranks only after selection. Soft support has no rank cap."""
-    def rank_input(b):
-        p, u, l = pair_key(b)
-        return dict(pair=p, upper=u, lower=l, upperGenome=b.get("upperGenome", ""),
-                    lowerGenome=b.get("lowerGenome", ""), alnLen=b["alnLen"])
-
-    stats = _rank_chr_partner_pairs(map(rank_input, before))
+    """Soft selection does not use either descriptive rank as a cap."""
+    stats = _rank_chr_partner_pairs(before)
     for row in report:
         row.update(stats[pair_key(row)], max_partners_per_chr=0, asa_pair_support=support,
                    partner_cap_mode="constraint_fallback" if fallback else "soft_support")
@@ -428,6 +430,7 @@ def _annotate_partner_report(before, report, drops, support, *, fallback=False):
         indices = {b["alignmentId"]: i for i, b in enumerate(before)}
         for b in drops:
             stat = stats[pair_key(b)]
+            b.update({k: stat[k] for k in PARTNER_RANK_FIELDS})
             b.update(source_block_index_after_filters=indices[b["alignmentId"]],
                      upper_block_rank=stat["upper_block_rank"], lower_block_rank=stat["lower_block_rank"],
                      chr_pair_block_count=stat["block_count"], chr_pair_aln_sum=stat["aln_sum"])
@@ -540,7 +543,7 @@ def _guided_equivalents(blocks):
     return [b for _, b in sorted(winners.values(), key=lambda item: item[0])]
 
 
-def _resolve_local_evidence(admitted, canonical, trace, seed, *, restore_subsumed=False):
+def _resolve_local_evidence(admitted, canonical, trace, seed, *, restore_subsumed=False, preserve_directions=False):
     """Resolve trusted ownership separately from the quality-ranked first vote.
 
     A higher-scoring secondary may have won the original geometric comparison.
@@ -548,6 +551,9 @@ def _resolve_local_evidence(admitted, canonical, trace, seed, *, restore_subsume
     represent that placement if it independently earns local protection. Never
     copy quality, status or coordinates between records. Keep the original vote
     for all other classes, including endpoint proxies and contested positions.
+    Budget filters also need a trusted representative for each trusted direction.
+    In those filters only, prefer actual trusted rows within each exact class
+    even when they do not meet the additional K exclusivity criteria.
     """
     def key(row):
         return _proxy_key(row), tuple(sorted(cigar_segments(row)))
@@ -581,13 +587,14 @@ def _resolve_local_evidence(admitted, canonical, trace, seed, *, restore_subsume
              for b in canonical]
     omitted = [b for _, b in sorted(subsumed.values(), key=lambda x: x[0])]
     trusted = _local_protection_ids(trial + omitted)
-    resolved = [b if b["alignmentId"] in trusted else orig for orig,b in zip(canonical,trial)]
+    resolved = [b if preserve_directions or b["alignmentId"] in trusted else orig for orig,b in zip(canonical,trial)]
     changes = {old["alignmentId"]: new["alignmentId"] for old,new in zip(canonical,resolved)
                if old["alignmentId"] != new["alignmentId"]}
     restored = [b for b in omitted if b["alignmentId"] in trusted]
     resolved.extend(restored)
     stage = _stage(canonical, resolved, "local_evidence_representatives", seed=seed,
-                   reason="equivalent_trusted_row_with_independent_support")
+                   reason=("equivalent_trusted_direction_representative" if preserve_directions
+                           else "equivalent_trusted_row_with_independent_support"))
     restored_ids = sorted(b["alignmentId"] for b in restored)
     stage.update(replaced_by=changes, added_alignment_ids=sorted(list(changes.values()) + restored_ids),
                  considered_classes=len(alternatives), subsumed_classes=len(omitted),
@@ -605,7 +612,7 @@ def _guided_result(canonical, args, seed, trace, candidates, method):
     ordinary_ids = {b["alignmentId"] for b in ordinary}
     eligible = ordinary_ids | candidates
     before = [b for b in canonical if b["alignmentId"] in eligible]
-    ranked, dropped, report = prune_chr_partners_by_block_count(
+    ranked, dropped, report = prune_chr_partners(
         before, params["max_partners_per_chr"], params["partner_cap_mode"])
     excluded = {b["alignmentId"] for b in dropped} & candidates
     protected = candidates - excluded
@@ -649,7 +656,7 @@ def _guided_result(canonical, args, seed, trace, candidates, method):
         stage.update(added_alignment_ids=recovery["added_alignment_ids"], parameters={"mode": mode})
         trace.append(stage)
     params.update(metrics)
-    params.update(local_protection=policy, final_metrics=metrics, noise_ratio=noise,
+    params.update(partner_rank_method=PARTNER_RANK_METHOD, local_protection=policy, final_metrics=metrics, noise_ratio=noise,
                   selection_policy="historical_best_then_local_exceptions_with_partner_cap",
                   search_selected_alignment_ids=sorted(selected), search_selected_score=search_score)
     history[-1].update(metrics, score=score, blocks=len(kept), noise_ratio=noise,
@@ -671,7 +678,7 @@ def _direct_filter(method, args, raw, source, admission, trace, seed):
         canonical = _guided_equivalents(raw)
         trace.append(_stage(raw, canonical, "equivalent_placements", seed=seed,
                             reason="same_direction_and_equivalent_geometry"))
-        canonical, local = _resolve_local_evidence(raw, canonical, trace, seed)
+        canonical, local = _resolve_local_evidence(raw, canonical, trace, seed, preserve_directions=True)
         kept, locked, audit = select(raw, canonical, local, getattr(args, "min_reduction", .2),
                                      getattr(args, "protection", "balanced"), cluster=method == "ml")
         params[method.replace("-", "_")] = audit
@@ -683,7 +690,9 @@ def _direct_filter(method, args, raw, source, admission, trace, seed):
         trace.append(stage)
     else:
         trace.append(_stage(raw, kept, "pass_through", seed=seed))
-    metrics = autotune.evaluate_final_metrics(kept, raw, params)
+    target = int(getattr(args, "target_blocks", 0) or 0)
+    metrics = autotune.evaluate_final_metrics(kept, raw, params, target_blocks=target)
+    params["target_blocks"] = target
     score = metrics["coverage"]
     params.update(metrics)
     params.update(score_kind="matched_axis_fraction", absolute_score=score,
@@ -692,6 +701,13 @@ def _direct_filter(method, args, raw, source, admission, trace, seed):
                   information_metrics=information_metrics(kept), canonical_blocks=len(canonical),
                   local_protection=dict(rule=method + "_evidence_locks" if method in BUDGET_METHODS else "none",
                                         protected_count=len(locked), protected_alignment_ids=sorted(locked)))
+    if method in BUDGET_METHODS:
+        # Preserve the old protected_* fields as the full set of budget locks.
+        # K is measured independently and is not an alias for the lock count.
+        params["local_protection"].update(
+            candidate_count=len(local), candidate_alignment_ids=sorted(local),
+            retained_K_count=len(local) - len(audit["old_K_lost"]),
+            budget_lock_count=len(locked), proxy_lock_count=audit["proxy_representatives"])
     row = {k:v for k,v in params.items() if isinstance(v, (int, float, str))}
     row.update(round=0, stage=method, score=score, blocks=len(kept), accepted=1, selected=1,
                raw_blocks=len(source), admitted_blocks=len(raw), noise_filter_status="disabled")
@@ -775,18 +791,25 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
             before = apply_filter_params(raw, params)
             kept, dropped, report = partner_selection(before, support)
             _annotate_partner_report(before, report, dropped, support)
-            metrics = autotune.evaluate_final_metrics(kept, raw, params, target_chr_fill=getattr(args, "target_chr_fill", .9))
+            metrics = autotune.evaluate_final_metrics(
+                kept, raw, params, target_chr_fill=getattr(args, "target_chr_fill", .9),
+                min_coverage=getattr(args, "auto_min_coverage", .65), target_blocks=params["target_blocks"])
             params.update(metrics)
+            params.update(final_metrics=dict(metrics), partner_cap_mode="soft_support", max_partners_per_chr=0)
             score, coverage = metrics["absolute_score"], metrics["coverage"]
             history = list(history) + [dict(round=len(history), stage="partner_replacement", score=score,
                                           absolute_score=score, coverage=coverage, blocks=len(kept), seed=seed,
+                                          target_blocks=params["target_blocks"], asa_method=method,
+                                          block_target_reached=metrics["block_target_reached"],
                                           accepted=1, **{k: params[k] for k in ("min_block", "min_identity", "min_mapq", "min_pair_aln", "min_pair_blocks")})]
             trace.append(_stage(raw, before, "original_selected_thresholds", seed=seed, parameters={k: params[k] for k in ("min_block", "min_identity", "min_mapq", "min_pair_aln", "min_pair_blocks")}))
             trace.append(_stage(before, kept, "soft_partner_replacement", score=score, reason="unsupported_partner", seed=seed))
         else:
             trace.append(_stage(input_blocks, kept, "original_search_final", score=score,
                                 reason="original_filter_partner_or_noise", seed=seed))
+        history[-1].update(asa_method=method, selected=1)
         params.update(asa_method=method, asa_alias_of=alias_of, admission=admission, alignment_trace=trace,
+                      retention_defined=bool(raw), admission_status=admission["status"],
                       information_metrics=information_metrics(kept), asa_retention=rho, asa_pair_support=support,
                       trace_granularity="input_dedup_if_enabled_and_original_final_only",
                       original_internal_stage_ids_available=False)
@@ -838,7 +861,7 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
             passing.update(local_protected)
             before = [b for b in canonical if b["alignmentId"] in passing]
         if method == "score":
-            candidate, drops, partner_report = prune_chr_partners_by_block_count(
+            candidate, drops, partner_report = prune_chr_partners(
                 before, getattr(args, "max_partners_per_chr", 4), getattr(args, "partner_cap_mode", "both"))
             candidate, _, _ = autotune._score_blocks_after_noise_filter(candidate, dominant["dominant_chr_pair_keys"], parameters,
                                              enabled=getattr(args, "final_noise_filter", True),
@@ -901,7 +924,8 @@ def run_asa(blocks, args=None, *, method=INFORMATION_CONSTRAINED, seed=None):
     _, kept, parameters, drops, report, before, selected = best
     minimum, ratios = _retention(kept, raw, protected, measure=measure)
     metrics = autotune.evaluate_final_metrics(kept, raw, parameters, dominant_chr_pair_keys=skeleton_keys if hybrid else None,
-                                              target_chr_fill=getattr(args, "target_chr_fill", .9))
+                                              target_chr_fill=getattr(args, "target_chr_fill", .9),
+                                              min_coverage=getattr(args, "auto_min_coverage", .65))
     score = (len(canonical) - len(kept)) / max(1, len(canonical))
     params = dict(parameters, **metrics)
     params.update(asa_method=method, asa_alias_of=alias_of,

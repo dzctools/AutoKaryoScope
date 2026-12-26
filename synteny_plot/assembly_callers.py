@@ -14,6 +14,7 @@ from urllib.parse import unquote
 
 from .fasta import is_fasta_input, read_fasta_records
 from .utils import open_maybe_gzip
+from .sv_validation import _vcf_fields, check_header, coordinate
 
 ASSEMBLY_CALLERS = ("paftools", "assemblytics", "mumandco", "nucdiff", "svanalyzer",
                     "dipcall", "pav", "svmu", "gsalign", "smartie-sv")
@@ -106,7 +107,7 @@ def _bed(path, caller):
         reader = csv.DictReader(src, delimiter="\t")
         required = {"#reference", "ref_start", "ref_stop", "ID", "size", "type"} if caller == "assemblytics" else {
             "#target_name", "target_start_0", "target_end_0", "sv_type", "sv_len"}
-        if not required <= set(reader.fieldnames or []):
+        if not required <= set(reader.fieldnames or []) or len(reader.fieldnames) != len(set(reader.fieldnames)):
             raise ValueError(f"{caller}: unsupported BED header in {path}")
         for i, row in enumerate(reader, 2):
             if None in row or None in row.values():
@@ -128,7 +129,7 @@ def _bed(path, caller):
                              int(row["target_end_0"]), abs(int(row["sv_len"])), native)
 
 
-def _nucdiff(paths):
+def _nucdiff(paths, *, audit=None):
     for path in paths:
         with open_maybe_gzip(path, "rt") as src:
             header = False
@@ -140,6 +141,8 @@ def _nucdiff(paths):
                 f = text.rstrip().split("\t")
                 if not header or len(f) != 9:
                     raise ValueError(f"Malformed NucDiff GFF3: {path}:{i}")
+                if audit is not None:
+                    audit["input_records"] += 1
                 attrs = dict(x.split("=", 1) for x in f[8].split(";") if "=" in x)
                 name = unquote(attrs.get("Name", f[2]))
                 # Names are defined relative to the query, even in *_ref_*.gff.
@@ -162,7 +165,8 @@ def _nucdiff(paths):
 def _svmu(path):
     with open_maybe_gzip(path, "rt") as src:
         reader = csv.DictReader(src, delimiter="\t")
-        if not {"REF_CHROM", "REF_START", "REF_END", "SV_TYPE", "ID", "LEN"} <= set(reader.fieldnames or []):
+        required = {"REF_CHROM", "REF_START", "REF_END", "SV_TYPE", "ID", "LEN"}
+        if not required <= set(reader.fieldnames or []) or len(reader.fieldnames) != len(set(reader.fieldnames)):
             raise ValueError(f"Unsupported SVMU header: {path}")
         for i, row in enumerate(reader, 2):
             if None in row or None in row.values():
@@ -177,14 +181,18 @@ def _svmu(path):
             yield _event(kind, row["ID"], row["REF_CHROM"], boundary, boundary, "", native)
 
 
-def _mumandco(path):
+def _mumandco(path, *, audit=None):
     """MUM&Co uses a symbolic REF for INS; it is not standard VCF padding."""
     with open_maybe_gzip(path, "rt") as src:
         header = None
         for i, line in enumerate(src, 1):
             if line.startswith("#CHROM\t"):
                 columns = line.rstrip("\r\n").split("\t")
-                if header or columns[:8] != ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]:
+                try:
+                    check_header(columns)
+                except ValueError as exc:
+                    raise ValueError(f"MUM&Co VCF {path}:{i}: {exc}") from exc
+                if header:
                     raise ValueError(f"Malformed MUM&Co VCF header: {path}:{i}")
                 header = columns
             if line.startswith("#") or not line.strip():
@@ -192,10 +200,18 @@ def _mumandco(path):
             f = line.rstrip().split("\t")
             if not header or len(f) != len(header):
                 raise ValueError(f"Malformed MUM&Co VCF: {path}:{i}")
-            tags = dict(x.split("=", 1) for x in f[7].split(";") if "=" in x)
+            if audit is not None:
+                audit["input_records"] += 1
+            try:
+                tags = _vcf_fields(f[6], f[7])
+                pos = coordinate(f[1], "POS")
+                if pos < 1:
+                    raise ValueError("POS must be positive")
+            except ValueError as exc:
+                raise ValueError(f"MUM&Co VCF {path}:{i}: {exc}") from exc
             if not {"SVTYPE", "END", "SVLEN"} <= tags.keys():
                 raise ValueError(f"Incomplete MUM&Co SV record: {path}:{i}")
-            kind, pos, end = tags["SVTYPE"], int(f[1]), int(tags["END"])
+            kind, end = tags["SVTYPE"], int(tags["END"])
             start = pos if kind == "INS" else min(pos, end) - 1
             stop = start if kind == "INS" else max(pos, end)
             native = dict(line=i, record=f, coordinate_system="MUM&Co reported 1-based regions; INS left anchor boundary",
@@ -206,7 +222,7 @@ def _mumandco(path):
             raise ValueError(f"Missing MUM&Co VCF header: {path}")
 
 
-def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run):
+def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run, *, reference_lengths=None):
     """Execute one assembly comparison, then yield the common event tuples."""
     ref, qry, work = Path(ref).resolve(), Path(qry).resolve(), Path(work).resolve()
     n = max(1, args.threads)
@@ -293,10 +309,13 @@ def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run):
     if not output.is_file() or not output.stat().st_size:
         raise RuntimeError(f"{caller} did not produce {output}; see {work / 'stderr.log'}")
     manifest["native_output"] = str(output)
+    manifest.update(input_records=0, skipped_reference_genotype=0, skipped_min_size=0)
     if fmt == "vcf":
         from .sv_import import _vcf
+        manifest["genotype_filter_scope"] = "record: skip if all parsed GT are 0, 0/0 or 0|0; no per-ALT GT filtering"
+        manifest["skipped_reference_genotype_unit"] = "normalized alleles"
         def records():
-            for _, row in _vcf(output, caller):
+            for _, row in _vcf(output, caller, audit=manifest, reference_lengths=reference_lengths):
                 native = json.loads(row["native_coordinates_json"])
                 # A known homozygous-reference genotype is not an observed variant.
                 raw = native.get("record", {})
@@ -305,6 +324,7 @@ def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run):
                 if samples and "GT" in keys:
                     genotypes = [s.split(":")[keys.index("GT")] for s in samples if len(s.split(":")) > keys.index("GT")]
                     if genotypes and all(g.replace("|", "/") in {"0", "0/0"} for g in genotypes):
+                        manifest["skipped_reference_genotype"] += 1
                         continue
                 yield _event(row["native_type"], row["id"], row["ref_chr"], row["ref_start"], row["ref_end"],
                              row["size_bp"], native, filt=row["filter"])
@@ -314,17 +334,20 @@ def run_pair(caller, ref, qry, preset, args, exes, work, manifest, run):
         if not snps.is_file():
             raise RuntimeError(f"NucDiff did not produce {snps}")
         manifest["additional_native_outputs"] = [str(snps)]
-        events = _nucdiff([output, snps])
+        events = _nucdiff([output, snps], audit=manifest)
     elif fmt == "svmu":
         events = _svmu(output)
     elif fmt == "mumandco":
-        events = _mumandco(output)
+        events = _mumandco(output, audit=manifest)
     else:
         events = _bed(output, caller)
     count = 0
     for event in events:
+        if fmt in {"svmu", "bed"}:
+            manifest["input_records"] += 1
         size = event[-2]
         if size not in {None, "", "."} and int(size) < args.external_sv_min_size:
+            manifest["skipped_min_size"] += 1
             continue
         count += 1
         yield event

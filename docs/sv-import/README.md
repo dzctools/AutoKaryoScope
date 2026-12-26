@@ -6,7 +6,7 @@ Import completed structural-variant results into AutoKaryoScope without rerunnin
 
 [Caller arguments](#caller-specific-arguments) | [Commands](#complete-commands) | [Multiple files](#several-files-or-callers) | [Multiple pairs](#several-assembly-pairs) | [File structures](#file-contents-and-coordinates) | [Input checklist](#input-checklist)
 
-> **Software availability:** AutoKaryoScope v1.3.0rc21 supports the formats below. The former native AutoKyS summary parser was removed; see [migration notes](../external-sv.md#migrating-from-rc15). Run `AutoKaryoScope --help-all` to see the formats supported by your installation.
+> **Software availability:** AutoKaryoScope v1.3.0rc24 supports the formats below. The former native AutoKyS summary parser was removed; see [migration notes](../external-sv.md#migrating-from-rc15). Run `AutoKaryoScope --help-all` to see the formats supported by your installation.
 
 ## Two different workflows
 
@@ -15,6 +15,8 @@ Import completed structural-variant results into AutoKaryoScope without rerunnin
 | `--sv-caller syri` | Run the external caller; the tool and its dependencies must be installed. |
 | `--sv-caller-file syri.out` | Import an existing output file; do not run its caller. |
 | `--sv-caller-file-format syri-out` | Choose the parser and its coordinate conventions. The default is `auto`. |
+
+For automatic VCF detection, use complete tool names in `##source`. For ambiguous origins, verify the producing caller and specify its format. See [VCF validation rules](../external-sv.md#vcf-coordinates-and-filters) and [adapter test coverage](../external-sv.md#validation-scope).
 
 The result filename is an example, not a required name. Substitute the path to your completed result. Different tools can use different coordinate conventions even when both produce VCF.
 

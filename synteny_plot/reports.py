@@ -3,7 +3,8 @@
 
 from pathlib import Path
 
-from .filters import count_chr_pair_blocks, summarize_chr_pair_dominance
+from .filters import (PARTNER_RANK_FIELDS, _rank_chr_partner_pairs, count_chr_pair_blocks,
+                      summarize_chr_pair_dominance)
 from .utils import natural_key
 
 def write_blocks_tsv(blocks, path):
@@ -24,7 +25,7 @@ def write_blocks_tsv(blocks, path):
             )
 
 
-def write_drawing_summary(path, before, after, protected, args, n_genomes):
+def write_drawing_summary(path, before, after, protected, args, n_genomes, *, pair_parameters=None):
     """All adjacent pairs, including empty or completely hidden rows."""
     pair_limit = args.block_limit if args.block else 0
     targets = args.auto_tune_paf and args.cap_to_target_blocks
@@ -35,11 +36,20 @@ def write_drawing_summary(path, before, after, protected, args, n_genomes):
                  filtered=0, drawn=0, hidden=0, protected=0, protected_drawn=0,
                  protected_hidden=0, proxy_filtered=0, proxy_drawn=0)
             for i in range(n_genomes-1)]
+    candidates = set()
+    for row in rows:
+        policy = (pair_parameters or {}).get(row["pair"], {}).get("local_protection", {})
+        ids = policy.get("candidate_alignment_ids", policy.get("protected_alignment_ids", ()))
+        candidates.update(ids)
+        row.update(K_candidates=len(ids), K_filtered=0, K_drawn=0,
+                   budget_locks=policy.get("budget_lock_count", 0),
+                   proxy_locks=policy.get("proxy_lock_count", 0))
     for objects, count, k in ((before, "filtered", "protected"), (after, "drawn", "protected_drawn")):
         for b in objects:
             row = rows[b["pair"]]
             row[count] += 1
             row[k] += int(b["alignmentId"] in protected)
+            row["K_" + count] += int(b["alignmentId"] in candidates)
             row["proxy_"+count] += int(not (b.get("_asa_segments") or b.get("_asa_display", {}).get("_asa_segments")))
     with Path(path).open("w") as out:
         out.write("\t".join(rows[0])+"\n")
@@ -90,29 +100,19 @@ def write_chr_pair_count_tsv(blocks, path):
 
 
 def write_chromosome_correspondence_tsv(blocks, path):
-    stat = count_chr_pair_blocks(blocks)
-    rows = list(stat.values())
-
-    best_by_upper = {}
-    best_by_lower = {}
-    for row in rows:
-        upper_key = (row["pair"], row["upper"])
-        lower_key = (row["pair"], row["lower"])
-        rank_key = (int(row.get("block_count", 0) or 0), int(row.get("aln_sum", 0) or 0))
-        if upper_key not in best_by_upper or rank_key > best_by_upper[upper_key][0]:
-            best_by_upper[upper_key] = (rank_key, row)
-        if lower_key not in best_by_lower or rank_key > best_by_lower[lower_key][0]:
-            best_by_lower[lower_key] = (rank_key, row)
+    rows = list(_rank_chr_partner_pairs(blocks).values())
+    best_by_upper = {(r["pair"], r["upper"]): r for r in rows if r["upper_partner_rank"] == 1}
+    best_by_lower = {(r["pair"], r["lower"]): r for r in rows if r["lower_partner_rank"] == 1}
 
     fields = [
         "pair", "upper_genome", "lower_genome",
         "upper_chr", "best_lower_chr",
         "block_count", "aln_sum",
-        "reciprocal_best", "lower_best_upper_chr",
+        "reciprocal_best", "lower_best_upper_chr", *PARTNER_RANK_FIELDS,
     ]
     out_rows = []
-    for (_, _), (_, row) in best_by_upper.items():
-        lower_best = best_by_lower.get((row["pair"], row["lower"]), (None, {}))[1]
+    for row in best_by_upper.values():
+        lower_best = best_by_lower[row["pair"], row["lower"]]
         lower_best_upper = lower_best.get("upper", "")
         out_rows.append({
             "pair": row["pair"],
@@ -124,6 +124,7 @@ def write_chromosome_correspondence_tsv(blocks, path):
             "aln_sum": row["aln_sum"],
             "reciprocal_best": int(lower_best_upper == row["upper"]),
             "lower_best_upper_chr": lower_best_upper,
+            **{k: row[k] for k in PARTNER_RANK_FIELDS},
         })
 
     out_rows = sorted(
@@ -141,7 +142,7 @@ def write_dropped_chr_pair_tsv(dropped, path):
         "pair", "upperGenome", "lowerGenome", "upper", "lower",
         "block_count", "aln_sum",
         "upper_rank", "upper_ratio", "lower_rank", "lower_ratio",
-        "reason",
+        "reason", *PARTNER_RANK_FIELDS,
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -217,6 +218,7 @@ def write_partner_pruning_report(rows, path):
         "exact_redundant_bp", "approximate_union_bp", "approximate_total_bp",
         "approximate_redundant_bp", "exact_unstranded_union_bp", "exact_unstranded_redundant_bp",
         "cross_direction_intersections_bp", "exact_definition", "cross_stratum_overlap",
+        *PARTNER_RANK_FIELDS,
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -238,7 +240,7 @@ def write_dropped_partner_blocks_tsv(blocks, path):
         "lower", "lowerStart", "lowerEnd", "lowerLen",
         "strand", "alnLen", "identity", "mapq",
         "upper_block_rank", "lower_block_rank", "chr_pair_block_count", "chr_pair_aln_sum",
-        "source_block_index_after_filters", "reason",
+        "source_block_index_after_filters", "reason", *PARTNER_RANK_FIELDS,
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -404,6 +406,7 @@ def write_preset_selection_report(preset_results, selected_preset, path):
         "asa_method", "score_kind", "selected_candidate", "minimum_retention", "constraint_feasible",
         "fallback_to_input", "block_target_reached", "admission_status", "admitted_blocks",
         "admission_min_block", "retention_defined",
+        "exact_records", "exact_paired_bp", "exact_union_bp", "exact_paired_to_union_ratio",
     ]
     with Path(path).open("w") as out:
         out.write("\t".join(fields) + "\n")
@@ -417,6 +420,9 @@ def write_preset_selection_report(preset_results, selected_preset, path):
                 "pair_label": x.get("pair_label", ""),
                 "preset": x.get("preset", ""),
                 "raw_blocks": len(x.get("raw_blocks", [])),
+                **{k: bp.get("information_metrics", {}).get(k, "")
+                   for k in ("exact_records", "exact_paired_bp", "exact_union_bp")},
+                "exact_paired_to_union_ratio": (bp.get("information_metrics", {}).get("exact_paired_to_union_ratio") or "NA"),
                 "admission_status": admission.get("status", ""),
                 "admitted_blocks": admission.get("admitted_blocks", ""),
                 "admission_min_block": admission.get("min_block") if admission.get("min_block") is not None else "",

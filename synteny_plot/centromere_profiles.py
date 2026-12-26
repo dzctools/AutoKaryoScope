@@ -4,7 +4,7 @@ import math
 from collections import defaultdict
 from pathlib import Path
 import shutil
-import subprocess
+from .native_fasta import fresh_indexes, indexed_window
 
 from .centromeres import _species_key
 from .fasta import is_fasta_input
@@ -118,15 +118,10 @@ def iter_native_sequences(regions, fasta_by_species):
         if path is None or not is_fasta_input(path):
             continue
         if shutil.which("samtools") and Path(str(path)+".fai").is_file():
-            for r in group:
-                locus = f"{r['chr']}:{r['start']+1}-{r['end']}"
-                data = subprocess.check_output(["samtools","faidx",str(path),locus]).splitlines()
-                if not data or data[0] != (">"+locus).encode():
-                    raise ValueError(f"FASTA header mismatch for {species}/{locus}")
-                seq = b"".join(data[1:])
-                if len(seq) != r["end"]-r["start"]:
-                    raise ValueError(f"Incomplete sequence for {species}/{locus}")
-                yield r, path, seq
+            with fresh_indexes([path], "samtools") as indexes:
+                for r in group:
+                    seq = indexed_window(path, r["chr"], r["start"], r["end"], "samtools", indexes)
+                    yield r, path, seq
         else:
             for region, seq in _stream_intervals(path, group):
                 yield region, path, seq

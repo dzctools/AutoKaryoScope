@@ -45,7 +45,10 @@ def _export_panel(source, root, letter, label, flag, seen):
     _save(manifest, doc)
     viewer = work / "viewer.html"
     stats = export_region(manifest, viewer, mark=flag)
-    rows = {r["id"]: (r["id"], r["chrom"], r["start"], r["end"]) for r in doc["rows"]}
+    # Row IDs are local to one manifest. Use the normalized assembly identity
+    # from the exported audit, including the documented label fallback.
+    audit = json.loads(viewer.with_suffix(".audit.json").read_text(encoding="utf-8"))
+    rows = {r["id"]: (r["species"], r["chrom"], r["start"], r["end"]) for r in audit["rows"]}
     pairs = {(p["upper"], p["lower"]): p for p in doc.get("pairs", [])}
     supplied = {}
     for spec in doc.get("events", []):

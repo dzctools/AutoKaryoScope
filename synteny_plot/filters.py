@@ -213,8 +213,8 @@ def count_chr_pair_blocks(blocks):
         if key not in stat:
             stat[key] = {
                 "pair": b["pair"],
-                "upperGenome": b["upperGenome"],
-                "lowerGenome": b["lowerGenome"],
+                "upperGenome": b.get("upperGenome", ""),
+                "lowerGenome": b.get("lowerGenome", ""),
                 "upper": b["upper"],
                 "lower": b["lower"],
                 "block_count": 0,
@@ -782,7 +782,9 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
     max_partners_per_chr = max(0, int(max_partners_per_chr))
     min_pair_blocks = max(1, int(min_pair_blocks))
 
-    stat = summarize_chr_pair_dominance(blocks)
+    # Keep the explicit weak-pair fraction based on summed alignment columns.
+    # Only the independent partner ceiling uses the nonduplicated endpoint span.
+    stat = add_chr_pair_dominance_metrics(_rank_chr_partner_pairs(blocks))
     keep = set()
     dropped = []
 
@@ -790,10 +792,10 @@ def filter_blocks_by_dominant_chr_pairs_with_report(blocks,
         reasons = []
         if x["block_count"] < min_pair_blocks:
             reasons.append(f"block_count<{min_pair_blocks}")
-        if max_partners_per_chr and x["upper_rank"] > max_partners_per_chr:
-            reasons.append(f"upper_rank>{max_partners_per_chr}")
-        if max_partners_per_chr and x["lower_rank"] > max_partners_per_chr:
-            reasons.append(f"lower_rank>{max_partners_per_chr}")
+        if max_partners_per_chr and x["upper_partner_rank"] > max_partners_per_chr:
+            reasons.append(f"upper_partner_rank>{max_partners_per_chr}")
+        if max_partners_per_chr and x["lower_partner_rank"] > max_partners_per_chr:
+            reasons.append(f"lower_partner_rank>{max_partners_per_chr}")
         if x["upper_ratio"] < weak_pair_ratio:
             reasons.append(f"upper_ratio<{weak_pair_ratio}")
         if x["lower_ratio"] < weak_pair_ratio:
@@ -886,17 +888,9 @@ def keep_top_blocks_by_max_bottom(blocks, max_bottom_per_top):
     if max_bottom_per_top <= 0:
         return blocks
 
-    per_pair_upper = defaultdict(lambda: defaultdict(int))
-    for b in blocks:
-        per_pair_upper[(b["pair"], b["upper"])][b["lower"]] += b["alnLen"]
-
-    allowed = set()
-    for key, lower_map in per_pair_upper.items():
-        ranked = sorted(lower_map.items(), key=lambda x: (-x[1], x[0]))
-        for lower, total in ranked[:max_bottom_per_top]:
-            allowed.add((key[0], key[1], lower))
-
-    return [b for b in blocks if (b["pair"], b["upper"], b["lower"]) in allowed]
+    stats = _rank_chr_partner_pairs(blocks)
+    return [b for b in blocks if stats[(b["pair"], b["upper"], b["lower"])]["upper_partner_rank"]
+            <= max_bottom_per_top]
 
 
 def limit_blocks(blocks, max_blocks):
@@ -905,45 +899,48 @@ def limit_blocks(blocks, max_blocks):
     return sorted(blocks, key=drawing_rank)[:max_blocks]
 
 
+PARTNER_RANK_METHOD = "min_endpoint_union_bp_then_natural_name"
+PARTNER_RANK_FIELDS = ("partner_rank_method", "upper_union_bp", "lower_union_bp",
+                       "partner_support_bp", "upper_partner_rank", "lower_partner_rank")
+
+
 def _rank_chr_partner_pairs(blocks):
-    """Return per chromosome-pair statistics ranked by block count, then aligned length."""
+    """Rank within each adjacent pair by the smaller endpoint-axis union.
+
+    The two axes are projected separately on [start, end) irrespective of strand.
+    Gaps inside endpoint boxes are included. This is not CIGAR-paired coverage.
+    Also report the former count ranks so changes can be audited independently.
+    """
+    if not isinstance(blocks, (tuple, list)):
+        blocks = list(blocks)
     stat = count_chr_pair_blocks(blocks)
-    by_upper = defaultdict(list)
-    by_lower = defaultdict(list)
-    for key, x in stat.items():
-        by_upper[(x["pair"], x["upper"])].append(key)
-        by_lower[(x["pair"], x["lower"])].append(key)
-
-    upper_rank = {}
-    lower_rank = {}
-
-    for group_key, keys in by_upper.items():
-        keys = sorted(
-            keys,
-            key=lambda k: (-stat[k]["block_count"], -stat[k]["aln_sum"], natural_key(stat[k]["lower"]), k),
-        )
-        for idx, key in enumerate(keys, start=1):
-            upper_rank[key] = idx
-
-    for group_key, keys in by_lower.items():
-        keys = sorted(
-            keys,
-            key=lambda k: (-stat[k]["block_count"], -stat[k]["aln_sum"], natural_key(stat[k]["upper"]), k),
-        )
-        for idx, key in enumerate(keys, start=1):
-            lower_rank[key] = idx
-
-    for key, x in stat.items():
-        x["upper_block_rank"] = upper_rank.get(key, 999999)
-        x["lower_block_rank"] = lower_rank.get(key, 999999)
-
+    grouped = defaultdict(list)
+    for b in blocks:
+        grouped[b["pair"], b["upper"], b["lower"]].append(b)
+    for key, rows in grouped.items():
+        entry = stat[key]
+        for axis in ("upper", "lower"):
+            start, end = axis + "Start", axis + "End"
+            entry[axis + "_union_bp"] = interval_union_length((b[start], b[end]) for b in rows)
+        entry.update(partner_support_bp=min(entry["upper_union_bp"], entry["lower_union_bp"]),
+                     partner_rank_method=PARTNER_RANK_METHOD)
+    for side, other in (("upper", "lower"), ("lower", "upper")):
+        groups = defaultdict(list)
+        for key, entry in stat.items():
+            groups[entry["pair"], entry[side]].append(key)
+        for keys in groups.values():
+            names = {k: (natural_key(stat[k][other]), k) for k in keys}
+            by_support = sorted(keys, key=lambda k: (-stat[k]["partner_support_bp"], names[k]))
+            by_count = sorted(keys, key=lambda k: (-stat[k]["block_count"], -stat[k]["aln_sum"], names[k]))
+            for rank, key in enumerate(by_support, 1):
+                stat[key][side + "_partner_rank"] = rank
+            for rank, key in enumerate(by_count, 1):
+                stat[key][side + "_block_rank"] = rank
     return stat
 
 
-def prune_chr_partners_by_block_count(blocks, max_partners=4, mode="both"):
-    """Prune chromosome-pair links by partner count.
-
-    Ranking rule: block_count descending, then aln_sum descending.
+def prune_chr_partners(blocks, max_partners=4, mode="both", *, legacy_count=False):
+    """Apply the partner cap by endpoint coverage, with a legacy library path.
 
     mode:
       upper: each upper chromosome keeps at most N lower partners.
@@ -962,14 +959,19 @@ def prune_chr_partners_by_block_count(blocks, max_partners=4, mode="both"):
         raise ValueError(f"Unknown partner-cap mode: {mode}; expected upper/lower/both")
 
     stat = _rank_chr_partner_pairs(blocks)
+    reasons_by_pair = {}
     keep = set()
     pair_report = []
 
     for key, x in stat.items():
+        if legacy_count:
+            x["partner_rank_method"] = "legacy_block_count_then_aln_sum"
+            for side in ("upper", "lower"):
+                x[side + "_partner_rank"] = x[side + "_block_rank"]
         reasons = []
-        if mode in {"upper", "both"} and x["upper_block_rank"] > max_partners:
+        if mode in {"upper", "both"} and x["upper_partner_rank"] > max_partners:
             reasons.append(f"upper_partner_rank>{max_partners}")
-        if mode in {"lower", "both"} and x["lower_block_rank"] > max_partners:
+        if mode in {"lower", "both"} and x["lower_partner_rank"] > max_partners:
             reasons.append(f"lower_partner_rank>{max_partners}")
         status = "dropped" if reasons else "kept"
         if not reasons:
@@ -979,6 +981,7 @@ def prune_chr_partners_by_block_count(blocks, max_partners=4, mode="both"):
         row["partner_cap_mode"] = mode
         row["status"] = status
         row["reason"] = ";".join(reasons)
+        reasons_by_pair[key] = row["reason"]
         pair_report.append(row)
 
     kept_blocks = []
@@ -995,11 +998,17 @@ def prune_chr_partners_by_block_count(blocks, max_partners=4, mode="both"):
             y["lower_block_rank"] = sx.get("lower_block_rank", "")
             y["chr_pair_block_count"] = sx.get("block_count", "")
             y["chr_pair_aln_sum"] = sx.get("aln_sum", "")
-            y["reason"] = next((r["reason"] for r in pair_report if (r["pair"], r["upper"], r["lower"]) == key), "partner_cap")
+            y.update({k: sx[k] for k in PARTNER_RANK_FIELDS})
+            y["reason"] = reasons_by_pair[key]
             dropped_blocks.append(y)
 
-    pair_report.sort(key=lambda x: (x["pair"], natural_key(x["upper"]), x["upper_block_rank"], natural_key(x["lower"])))
+    pair_report.sort(key=lambda x: (x["pair"], natural_key(x["upper"]), x["upper_partner_rank"], natural_key(x["lower"])))
     return kept_blocks, dropped_blocks, pair_report
+
+
+def prune_chr_partners_by_block_count(blocks, max_partners=4, mode="both"):
+    """Compatibility entry point for callers that explicitly request count ranking."""
+    return prune_chr_partners(blocks, max_partners, mode, legacy_count=True)
 
 
 def chr_block_count_rows(blocks, stage=""):
@@ -1032,3 +1041,32 @@ def chr_block_count_rows(blocks, stage=""):
         })
     rows.sort(key=lambda r: (r["stage"], r["adjacent_pair"], r["row_role"], natural_key(r["chr"])))
     return rows
+
+
+def cleanup_by_adjacent_pair(blocks, cleanup, **options):
+    """Run a final cleanup with a separate empty-result guard for each comparison.
+
+    The only eligible rows are those that survived the upstream filters. A
+    missing pair is never repopulated. Keep the original order on output.
+    """
+    grouped = defaultdict(list)
+    for row in blocks:
+        grouped[row["pair"]].append(row)
+    eligible = set()
+    report = []
+    info = dict(kept_pairs=0, dropped_pairs=0, per_pair_status={})
+    for pair, rows in grouped.items():
+        kwargs = options.copy()
+        if "dominant_chr_pair_keys" in kwargs:
+            kwargs["dominant_chr_pair_keys"] = [key for key in kwargs["dominant_chr_pair_keys"]
+                                                if key[0] == pair]
+        kept, records, details = cleanup(rows, **kwargs)
+        eligible.update(id(b) for b in kept)
+        info["per_pair_status"][str(pair)] = details["status"]
+        for k in ("kept_pairs", "dropped_pairs"):
+            info[k] += details[k]
+        report.extend(records)
+    statuses = set(info["per_pair_status"].values())
+    info["status"] = ("empty_input" if not statuses else
+                      next(iter(statuses)) if len(statuses) == 1 else "mixed")
+    return [b for b in blocks if id(b) in eligible], report, info

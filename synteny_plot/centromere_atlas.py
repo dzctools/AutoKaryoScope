@@ -42,6 +42,15 @@ def refresh_atlas(bundle, output, matrix_files=()):
     for matrix in data["matrices"]:
         validate_matrix_provenance(matrix, candidates)
     render_detail(data)
+    # render_detail validates the local path syntax, but the published bundle
+    # also needs every existing payload, including those from an earlier refresh.
+    for group, field in (("candidates", "detailFile"), ("matrices", "dataFile")):
+        for record in data[group]:
+            if record.get(field) is None:
+                continue
+            path = bundle / record[field]
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"Missing or empty {field} for {record['id']}: {record[field]}")
     shards = {}
     n = 0
     for matrix in additions:

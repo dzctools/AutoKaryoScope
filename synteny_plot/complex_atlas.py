@@ -59,8 +59,11 @@ def assemble(inventory, windows, links, manifests, out):
             return key.replace(" ", "_")
         return key
 
+    def inventory_length(row, chrom):
+        return indexed.get((species_key(row), chrom), {}).get("length")
+
     for i,manifest in enumerate(manifests,1):
-        d=build_region_data(manifest)
+        d=build_region_data(manifest, inventory=inventory_length)
         rows={r["id"]:r for r in d["rows"]}
         href=f"locus_{i}.html"
         export_region(manifest,out/href,"index.html",mark=True)

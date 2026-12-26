@@ -6,12 +6,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .native_fasta import fresh_indexes, indexed_window
+
 
 def relative(path, directory):
     return os.path.relpath(Path(path).resolve(), Path(directory).resolve())
 
 
-def _window(row, base, samtools):
+def _window(row, base, samtools, indexes=None):
     seqid, chrom, start, end = (row[k] for k in ("id", "chrom", "start", "end"))
     if not isinstance(seqid, str) or not seqid or any(c.isspace() or c == ">" for c in seqid):
         raise ValueError("Local FASTA row id must be a nonempty token")
@@ -20,21 +22,15 @@ def _window(row, base, samtools):
     if bool(row.get("fasta")) == bool(row.get("window_fasta")):
         raise ValueError(f"{seqid}: supply one of fasta (genome) or window_fasta (extracted window)")
     if row.get("fasta"):
-        fa = base / row["fasta"]
-        if not Path(str(fa)+".fai").is_file():
-            raise ValueError(f"Missing index for {fa}; create it with samtools faidx before running")
-        region = f"{chrom}:{start+1}-{end}"
-        proc = subprocess.run([samtools, "faidx", str(fa), region], check=True, stdout=subprocess.PIPE)
-        raw, expected = proc.stdout, region
+        sequence = indexed_window(base / row["fasta"], chrom, start, end, samtools, indexes).upper()
     else:
-        raw, expected = (base / row["window_fasta"]).read_bytes(), seqid
-    lines=raw.splitlines()
-    header, body = (lines[0], lines[1:]) if lines else (b"", [])
-    if not header.startswith(b">") or header[1:].split(None,1)[:1] != [expected.encode()]:
-        raise ValueError(f"{seqid}: FASTA header does not identify the requested window")
-    if any(line.startswith(b">") for line in body):
-        raise ValueError(f"{seqid}: window FASTA contains multiple records")
-    sequence = b"".join(body).upper()
+        lines = (base / row["window_fasta"]).read_bytes().splitlines()
+        header, body = (lines[0], lines[1:]) if lines else (b"", [])
+        if not header.startswith(b">") or header[1:].split(None,1)[:1] != [seqid.encode()]:
+            raise ValueError(f"{seqid}: FASTA header does not identify the requested window")
+        if any(line.startswith(b">") for line in body):
+            raise ValueError(f"{seqid}: window FASTA contains multiple records")
+        sequence = b"".join(body).upper()
     if len(sequence) != end-start or not set(sequence).issubset(b"ACGTRYSWKMBDHVN"):
         raise ValueError(f"{seqid}: window is truncated, incorrectly sized, or contains non-DNA characters")
     return sequence
@@ -74,18 +70,20 @@ def align_windows(manifest_path, work, binary="minimap2", samtools="samtools", t
     report = {"aligner":"minimap2","version":version,"preset":preset,"secondary":secondary,
               "threads":threads,"inputs":[],"commands":[]}
     fastas=[]
-    for i,row in enumerate(rows):
-        seq=_window(row,path.parent,samtools)
-        name=f"row_{i+1:02}.fa"
-        with (work/name).open("wb") as handle:
-            handle.write((">"+row["id"]+"\n").encode())
-            for j in range(0,len(seq),80):
-                handle.write(seq[j:j+80]+b"\n")
-        report["inputs"].append({"id":row["id"],"chrom":row["chrom"],"start":row["start"],"end":row["end"],
-                                 "sequence_sha256":hashlib.sha256(seq).hexdigest()})
-        row.pop("fasta",None)
-        row["window_fasta"]=name
-        fastas.append(name)
+    native_paths = [path.parent / r["fasta"] for r in rows if r.get("fasta")]
+    with fresh_indexes(native_paths, samtools, work) as indexes:
+        for i,row in enumerate(rows):
+            seq=_window(row,path.parent,samtools,indexes)
+            name=f"row_{i+1:02}.fa"
+            with (work/name).open("wb") as handle:
+                handle.write((">"+row["id"]+"\n").encode())
+                for j in range(0,len(seq),80):
+                    handle.write(seq[j:j+80]+b"\n")
+            report["inputs"].append({"id":row["id"],"chrom":row["chrom"],"start":row["start"],"end":row["end"],
+                                     "sequence_sha256":hashlib.sha256(seq).hexdigest()})
+            row.pop("fasta",None)
+            row["window_fasta"]=name
+            fastas.append(name)
     for i,(t,q) in enumerate(zip(fastas,fastas[1:])):
         key=rows[i]["id"],rows[i+1]["id"]
         if key in skipped:

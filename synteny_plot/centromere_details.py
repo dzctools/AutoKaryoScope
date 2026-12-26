@@ -171,6 +171,11 @@ def make_comparisons(candidates, catalog):
     for link in catalog.get("links", []):
         for u in indexed[link["upperSpecies"],link["upperChr"]]:
             for v in indexed[link["lowerSpecies"],link["lowerChr"]]:
+                # Overview fragments already clipped to a specific window pair
+                # must not leak into other overlapping windows on this chromosome.
+                if any(k in link and list(link[k]) != [c["window"]["start"], c["window"]["end"]]
+                       for k, c in (("upperWindow", u), ("lowerWindow", v))):
+                    continue
                 part = _clipped(link,u["window"],v["window"])
                 if part is None:
                     continue
@@ -205,24 +210,34 @@ def add_repeats(candidates, lengths, root, sources):
         if sp not in lengths:
             raise ValueError(f"Repeat annotation has unknown species {sp}")
         path = Path(path)
-        n = matched = 0
+        n = matched = unknown = outside = 0
         count_by_candidate = defaultdict(int)
         for item in iter_repeat_features(path):
             n += 1
             item = normalise_chunk_feature(item,lengths[sp])
             if item is None:
+                unknown += 1
                 continue
+            before = matched
             item["source"] = title
             for c in indexed[sp,item["chr"]]:
                 if item["start"] < c["window"]["end"] and item["end"] > c["window"]["start"]:
                     c["repeats"].append(item)
                     count_by_candidate[c["id"]] += 1
                     matched += 1
+            outside += int(before == matched)
+        status = ("empty" if n == 0 else "unknown_sequence" if unknown == n else
+                  "outside_windows" if not matched else "loaded")
+        counts = dict(inputRecords=n, unknownSequenceRecords=unknown, outsideWindowRecords=outside,
+                      assignedRecords=n-unknown-outside, windowAssignments=matched)
         for c in candidates:
             if c["species"] == sp:
-                c["sources"].append(dict(name=title,path=str(path),status="loaded",
-                                          records=count_by_candidate[c["id"]]))
-        audit.append(dict(species=sp,source=title,path=str(path),inputRecords=n,windowAssignments=matched))
+                hits = count_by_candidate[c["id"]]
+                local = status if hits or status in {"empty", "unknown_sequence"} else "no hits"
+                c["sources"].append(dict(name=title, path=str(path), status=local, records=hits, **counts))
+                if local == "unknown_sequence":
+                    c["notes"].append(f"{title}: no input sequence matched this assembly ({unknown} records).")
+        audit.append(dict(species=sp, source=title, path=str(path), status=status, **counts))
     for c in candidates:
         c["repeats"].sort(key=lambda f:(f["start"],f["end"],f.get("source","")))
         summary_records = (dict(f,name="Reported period: "+str(f["period"])+" bp")

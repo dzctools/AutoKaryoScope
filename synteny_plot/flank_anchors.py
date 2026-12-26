@@ -5,6 +5,17 @@ from collections import defaultdict
 from pathlib import Path
 
 from .complex_regions import _lines, _project
+from .paf import parse_paf_fields, validate_paf_cigar
+
+
+def checked_alignments(path):
+    declared = {}
+    for line, fields in _lines(path):
+        context = f"PAF {path}:{line}"
+        row = parse_paf_fields(fields, context, declared)
+        cigar = validate_paf_cigar(row, context)
+        if cigar is not None:
+            yield line, fields, cigar
 
 
 def overlap(a, b):
@@ -65,9 +76,7 @@ def scan(windows, species, pafs, flank=50000, min_bp=25000, min_mapq=40):
     report=[]
     for u,l,path in zip(species,species[1:],pafs):
         hits=defaultdict(list)
-        for line,f in _lines(path):
-            if len(f)<12:
-                raise ValueError(f"{path}:{line}: malformed PAF")
+        for line,f,cg in checked_alignments(path):
             for axis,sp,chrom,c0,c1,length,dest in (
                 (0,u,f[5],f[7],f[8],f[6],f[0]),(1,l,f[0],f[2],f[3],f[1],f[5])):
                 indices=indexed.get((sp,chrom))
@@ -78,9 +87,6 @@ def scan(windows, species, pafs, flank=50000, min_bp=25000, min_mapq=40):
                     a,b=windows[i]["candidate"]
                     for side,span in enumerate(((max(0,a-flank),a),(b,min(n,b+flank)))):
                         if not overlap((s,e),span):
-                            continue
-                        cg=next((t[5:] for t in f[12:] if t.startswith("cg:Z:")),None)
-                        if cg is None:
                             continue
                         for src,dst,bp in clips(f,cg,axis,span):
                             if bp>=12000:
@@ -115,7 +121,11 @@ def main(argv=None):
         p.error("provide distinct species in order and one target/query PAF per adjacent pair")
     if not 12000<=a.min_anchor_bp<=a.flank or not 0<=a.min_mapq<255 or a.output.exists():
         p.error("invalid anchor thresholds or output already exists")
+    try:
+        records = scan(json.loads(a.windows.read_text())["windows"], a.species, a.pafs,
+                       a.flank, a.min_anchor_bp, a.min_mapq)
+    except (ValueError, OSError, KeyError) as exc:
+        p.error(str(exc))
     with a.output.open("x",encoding="utf-8") as dest:
-        json.dump(scan(json.loads(a.windows.read_text())["windows"],a.species,a.pafs,
-                       a.flank,a.min_anchor_bp,a.min_mapq),dest)
+        json.dump(records,dest)
         dest.write("\n")

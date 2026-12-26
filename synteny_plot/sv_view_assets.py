@@ -278,11 +278,21 @@ SV_VIEW_JS = r"""
     const bundleSummary = role(el("div", "sv-summary sv-bundle-summary", undefined, root), "bundle-summary");
     bundleSummary.textContent = "Bundle total: " + events.length + " available calls; " +
       callers.map(c => name(c) + " " + totalFor(c)).join("; ");
+    if (!events.length) {
+      bundleSummary.textContent = "No events imported. Review Sources / status and upstream filters.";
+    } else if (events.every(e => e.defaultVisible === false)) {
+      bundleSummary.textContent += " | All records initially hidden by status. Select Include filtered calls.";
+    }
+    const policy = bundle.alignmentLinkPolicy;
+    if (colorLinks && policy?.unverifiedIntervalBlocks) {
+      bundleSummary.textContent += " | Interval colors require paired CIGAR evidence. Skipped " +
+        policy.unverifiedIntervalBlocks + " eligible alignment(s) without a validated path.";
+    }
     const sources = role(el("details", "", undefined, root), "sources");
     el("summary", "", "Sources / status", sources);
     el("p", "", "These records come from external software. Check each source for filters and confidence.", sources);
     el("pre", "", json({callers: bundle.callers || [], counts: bundle.counts == null ? {} : bundle.counts,
-      importedSources: bundle.sources || []}), sources);
+      importedSources: bundle.sources || [], alignmentLinkPolicy: policy}), sources);
     const sourceList = el("ul", "", undefined, sources);
     const files = new Map();
     for (const event of events) {
@@ -458,7 +468,7 @@ SV_VIEW_JS = r"""
       const event = item.event;
       const y = segment.axis.y + (LANES[event.caller] == null ? 24 : LANES[event.caller]);
       const d = segment.anchor ? "M " + segment.x0 + " " + y + " v 5" :
-        rails ? "M " + segment.x0 + " " + y + " H " + Math.max(segment.x0 + 2, segment.x1) :
+        rails ? "M " + segment.x0 + " " + y + " H " + segment.x1 :
         "M " + segment.x0 + " " + (y + 7) + " V " + y + " H " + segment.x1 + " V " + (y + 7);
       const g = doc.createElementNS(NS, "g");
       g.setAttribute("class", "sv-record"); g.setAttribute("tabindex", "0");
@@ -476,7 +486,7 @@ SV_VIEW_JS = r"""
         path.setAttribute("vector-effect", "non-scaling-stroke");
         if (cls === visibleMark) {
           path.setAttribute("fill", "none"); path.setAttribute("stroke", colorFor(kind(event)));
-          path.setAttribute("stroke-width", "2"); path.setAttribute("stroke-linecap", "round");
+          path.setAttribute("stroke-width", "2"); path.setAttribute("stroke-linecap", rails ? "butt" : "round");
           path.setAttribute("stroke-dasharray", DASHES[event.caller] || "");
         } else {
           path.setAttribute("fill", "none"); path.setAttribute("stroke", "transparent");

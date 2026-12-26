@@ -178,7 +178,13 @@ def select(raw, canonical, local, target, protection, *, cluster=True):
     kept = [b for i, b in enumerate(rows) if i not in removed]
     locked = {rows[i]["alignmentId"] for i in protected}
     minimum, ratios = asa._retention(kept, raw, set())
-    fallback = (not soft and minimum < .95) or not locked <= {b["alignmentId"] for b in kept}
+    # Recheck against admission, not just canonical representatives. A higher
+    # quality secondary may share a path with the only trusted row on a strand.
+    def trusted_directions(items):
+        return {asa.pair_key(b) + (b["strand"],) for b in items if asa._trusted_local_row(b)}
+    required = trusted_directions(raw)
+    missing = required - trusted_directions(kept)
+    fallback = (not soft and minimum < .95) or bool(missing) or not locked <= {b["alignmentId"] for b in kept}
     if fallback:
         kept = list(raw)
         minimum, ratios = asa._retention(kept, raw, set())
@@ -188,6 +194,7 @@ def select(raw, canonical, local, target, protection, *, cluster=True):
               else "no_separation" if not assignments else "protected_or_budget_exhausted")
     audit = dict(model=model, protection=protection, min_reduction=target, target_count=goal,
                  admitted=len(raw), canonical=len(rows), retained=len(kept), removed=actual,
+                 trusted_direction_count=len(required), missing_directions_before_fallback=sorted(missing),
                  reduction=actual / len(raw) if raw else None, target_met=met if raw else None,
                  stop_reason=reason, fallback_to_input=fallback, locked_count=len(locked),
                  proxy_representatives=len(rows)-exact, minimum_retention=minimum, ratios=ratios,

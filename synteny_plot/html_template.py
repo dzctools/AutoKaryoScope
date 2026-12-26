@@ -403,6 +403,7 @@ __CEN_DIALOG_STYLE__
     <input id="canvasWidthInput" type="number" step="1" inputmode="numeric" style="width:7em"/> px
   </label>
   <button onclick="resetWidth()">Reset width</button>
+  <span id="layoutNotice" role="status" hidden></span>
   <label for="canvasHeightInput" style="white-space:nowrap">Canvas height
     <input id="canvasHeightInput" type="number" step="1" inputmode="numeric" style="width:7em"/> px
   </label>
@@ -633,23 +634,33 @@ function buildLayout(records, turnedSet, x0, width) {
   if (!records || records.length === 0) return {};
   const totalLen = records.reduce((s, r) => s + r.length, 0);
   const gap = totalLen * CONFIG.gapRatio;
-  const total = totalLen + gap * Math.max(0, records.length - 1);
+  const n = records.length;
+  // Limit blank space only if it would leave less than one unit per bar
+  // on average (or half the panel when there are more bars than pixels).
+  const barBudget = Math.min(n, width / 2);
+  const maxGap = n > 1 ? totalLen * ((width - barBudget) / barBudget) / (n - 1) : 0;
+  const usedGap = Math.min(gap, maxGap);
+  const total = totalLen + usedGap * (n - 1);
+  const right = x0 + width;
+  const layout = Object.create(null);
+  const fit = {base_gap_px: usedGap / total * width, gap_capped: n > 1 && usedGap < gap,
+    precision_floor_count: 0};
+  layoutFits.set(layout, fit);
 
-  let cursor = 0;
-  const layout = {};
-
-  for (const r of records) {
-    const a = x0 + (cursor / total) * width;
-    const b = x0 + ((cursor + r.length) / total) * width;
-
-    layout[r.seq_id] = {
-      x0: a,
-      x1: b,
-      len: r.length,
-      reversed: turnedSet.has(r.seq_id)
-    };
-
-    cursor += r.length + gap;
+  // Reserve only floating-point resolution, never a visible pixel per
+  // sequence. Adjacent endpoints share the same cursor at zero gap.
+  const epsilon = 8 * Number.EPSILON * Math.max(1, right);
+  let cursor = 0, last = x0;
+  for (let i = 0; i < n; i++) {
+    const r = records[i];
+    const limit = right - (n - i - 1) * epsilon;
+    const a = Math.max(last, Math.min(limit - epsilon, x0 + (cursor / total) * width));
+    const end = i === n - 1 ? right : x0 + ((cursor + r.length) / total) * width;
+    const b = Math.min(limit, Math.max(a + epsilon, end));
+    if (b !== end) fit.precision_floor_count++;
+    layout[r.seq_id] = {x0: a, x1: b, len: r.length, reversed: turnedSet.has(r.seq_id)};
+    last = b;
+    cursor += r.length + usedGap;
   }
 
   return layout;
@@ -671,6 +682,7 @@ function placementPairKey(pair, upper, lower) {
   return JSON.stringify([Number(pair), String(upper), String(lower)]);
 }
 
+const layoutFits = new WeakMap();
 const placementSupport = new Map();
 for (const block of BLOCKS) {
   const length = Number(block.alnLen);
@@ -681,7 +693,7 @@ for (const block of BLOCKS) {
 
 function buildSyntenyLayout(rowIndex, previousRowIndex, records, turnedSet, x0, width, prevLayout) {
   const baseLayout = buildLayout(records, turnedSet, x0, width);
-  if (!records || records.length === 0 || !prevLayout || Number(rowIndex) !== Number(previousRowIndex) + 1) {
+  if (!prevLayout || !records || records.length === 0 || Number(rowIndex) !== Number(previousRowIndex) + 1) {
     return baseLayout;
   }
 
@@ -693,7 +705,7 @@ function buildSyntenyLayout(rowIndex, previousRowIndex, records, turnedSet, x0, 
   records.forEach((r, idx) => {
     const base = baseLayout[r.seq_id];
     if (!base) return;
-    const chrWidth = Math.max(1, base.x1 - base.x0);
+    const chrWidth = base.x1 - base.x0;
     let center = (base.x0 + base.x1) / 2;
     const uppers = dominantUppersForLower(previousRowIndex, r.seq_id, prevLayout);
     if (uppers.length) {
@@ -727,6 +739,16 @@ function buildSyntenyLayout(rowIndex, previousRowIndex, records, turnedSet, x0, 
     return a.idx - b.idx;
   });
 
+  // If the preferred separation cannot fit, the equal gaps of the
+  // length-proportional layout exhaust the available space. Repack in
+  // partner order, never in input order, without dropping any sequence.
+  const fit = layoutFits.get(baseLayout);
+  if (intervals.length > 1 && fit && fit.base_gap_px < minGap) {
+    const packed = buildLayout(intervals.map(item => records[item.idx]), turnedSet, x0, width);
+    layoutFits.get(packed).preferred_gap_reduced = true;
+    return packed;
+  }
+
   let cursor = leftBound;
   for (const item of intervals) {
     item.x0 = Math.max(item.center - item.width / 2, cursor);
@@ -745,14 +767,24 @@ function buildSyntenyLayout(rowIndex, previousRowIndex, records, turnedSet, x0, 
   cursor = leftBound;
   for (const item of intervals) {
     if (item.x0 < cursor) {
-      const shift = cursor - item.x0;
-      item.x0 += shift;
-      item.x1 += shift;
+      item.x0 = cursor;
+      item.x1 = cursor + item.width;
     }
     cursor = item.x1 + minGap;
   }
 
-  const layout = {};
+  // Absorb roundoff from the two passes at the right edge.
+  let bound = rightBound;
+  for (let i = intervals.length - 1; i >= 0; i--) {
+    const item = intervals[i];
+    if (item.x1 > bound) {
+      item.x1 = bound;
+      item.x0 = Math.max(leftBound, bound - item.width);
+    }
+    bound = item.x0;
+  }
+  const layout = Object.create(null);
+  if (fit) layoutFits.set(layout, fit);
   for (const item of intervals) {
     layout[item.seq_id] = {
       x0: item.x0,
@@ -775,7 +807,11 @@ function buildOverviewLayout(rowIndex, previousRowIndex, records, turnedSet, x0,
   // Added annotation-only scaffolds occupy a separate panel; legacy coordinates stay fixed.
   const extras = records.filter(r => r.overviewOnly);
   if (extras.length) {
-    for (const [id, item] of Object.entries(buildLayout(extras, turnedSet, CONFIG.width + overviewExtraGap, overviewExtraWidth))) {
+    const extraLayout = buildLayout(extras, turnedSet, CONFIG.width + overviewExtraGap, overviewExtraWidth);
+    const fit = layoutFits.get(layout) || {};
+    fit.additional_panel = layoutFits.get(extraLayout);
+    layoutFits.set(layout, fit);
+    for (const [id, item] of Object.entries(extraLayout)) {
       layout[id] = {...item, overviewOnly: true};
     }
   }
@@ -793,26 +829,15 @@ function mapX(layout, chr, bp) {
   return item.x0 + frac * (item.x1 - item.x0);
 }
 
-function blockIntervalX(layout, chr, start, end, alnLen) {
+function blockIntervalX(layout, chr, start, end) {
   const item = layout[chr];
-  if (!item) return null;
-
-  const x1 = mapX(layout, chr, start);
-  const x2 = mapX(layout, chr, end);
-  if (x1 === null || x2 === null) return null;
-
-  const chrWidth = Math.max(1, Math.abs(item.x1 - item.x0));
-  const blockFrac = item.len > 0 ? Math.min(1, Math.max(0, Number(alnLen || 0) / item.len)) : 0;
-  const blockWidth = Math.max(1.2, chrWidth * blockFrac);
-  const center = (x1 + x2) / 2;
-  const left = Math.max(Math.min(item.x0, item.x1), center - blockWidth / 2);
-  const right = Math.min(Math.max(item.x0, item.x1), center + blockWidth / 2);
-
-  return {
-    left: Math.min(left, right),
-    right: Math.max(left, right),
-    frac: blockFrac
-  };
+  if (!item || !(item.len > 0)) return null;
+  // PAF alignment columns include gaps. Project each axis independently,
+  // including subpixel intervals. Never widen a coordinate interval for visibility.
+  const lo = Math.max(0, start), hi = Math.min(item.len, end);
+  if (!(lo < hi)) return null;
+  const a = mapX(layout, chr, lo), b = mapX(layout, chr, hi);
+  return {left: Math.min(a, b), right: Math.max(a, b), frac: (hi - lo) / item.len};
 }
 
 function linkPath(x1, y1, x2, y2, reverse) {
@@ -822,7 +847,7 @@ function linkPath(x1, y1, x2, y2, reverse) {
   const c1y = midY + bend;
   const c2x = x2;
   const c2y = midY - bend;
-  return `M ${x1.toFixed(2)} ${y1.toFixed(2)} C ${c1x.toFixed(2)} ${c1y.toFixed(2)}, ${c2x.toFixed(2)} ${c2y.toFixed(2)}, ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+  return `M ${x1} ${y1.toFixed(2)} C ${c1x} ${c1y.toFixed(2)}, ${c2x} ${c2y.toFixed(2)}, ${x2} ${y2.toFixed(2)}`;
 }
 
 function ribbonPath(u1, u2, y1, l1, l2, y2, reverse) {
@@ -833,10 +858,10 @@ function ribbonPath(u1, u2, y1, l1, l2, y2, reverse) {
   const botC1y = midY - bend;
   const botC2y = midY + bend;
   return (
-    `M ${u1.toFixed(2)} ${y1.toFixed(2)} ` +
-    `C ${u1.toFixed(2)} ${topC1y.toFixed(2)}, ${l1.toFixed(2)} ${topC2y.toFixed(2)}, ${l1.toFixed(2)} ${y2.toFixed(2)} ` +
-    `L ${l2.toFixed(2)} ${y2.toFixed(2)} ` +
-    `C ${l2.toFixed(2)} ${botC1y.toFixed(2)}, ${u2.toFixed(2)} ${botC2y.toFixed(2)}, ${u2.toFixed(2)} ${y1.toFixed(2)} Z`
+    `M ${u1} ${y1.toFixed(2)} ` +
+    `C ${u1} ${topC1y.toFixed(2)}, ${l1} ${topC2y.toFixed(2)}, ${l1} ${y2.toFixed(2)} ` +
+    `L ${l2} ${y2.toFixed(2)} ` +
+    `C ${l2} ${botC1y.toFixed(2)}, ${u2} ${botC2y.toFixed(2)}, ${u2} ${y1.toFixed(2)} Z`
   );
 }
 
@@ -1058,7 +1083,7 @@ function drawChromosomes(records, layout, y, rowIndex) {
     const rectAttrs = {
       x: item.x0,
       y: y - barH / 2,
-      width: Math.max(1, item.x1 - item.x0),
+      width: (item.x1 - item.x0),
       height: barH,
       class: "chr",
       style: "fill:" + rectColor
@@ -1073,7 +1098,7 @@ function drawChromosomes(records, layout, y, rowIndex) {
       pt.x = event.clientX;
       pt.y = event.clientY;
       const loc = pt.matrixTransform(svg.getScreenCTM().inverse());
-      let frac = (loc.x - item.x0) / Math.max(1, item.x1 - item.x0);
+      let frac = (loc.x - item.x0) / (item.x1 - item.x0);
       frac = Math.max(0, Math.min(1, frac));
       const bp = item.reversed ? Math.round((1 - frac) * r.length) : Math.round(frac * r.length);
       showTip(`genome: ${GENOMES[rowIndex].label}<br>chr: ${r.seq_id}<br>pos: ${fmtInt(bp)} bp`, event);
@@ -1111,7 +1136,8 @@ function drawChromosomeScaleTicks(item, chrLen, baseY) {
   const tickH = 9;
   const numTicks = Math.floor(chrLen / step);
   for (let i = 0; i <= numTicks; i++) {
-    const frac = (i * step) / chrLen;
+    const native = (i * step) / chrLen;
+    const frac = item.reversed ? 1 - native : native;
     const x = item.x0 + frac * (item.x1 - item.x0);
     svg.appendChild(makeSvgEl("line", {
       x1: x, y1: baseY + 2,
@@ -1127,7 +1153,7 @@ function drawChromosomeScaleTicks(item, chrLen, baseY) {
   }));
 }
 
-function drawGlobalScaleBar(layout, records, y) {
+function drawGlobalScaleBar(layout, records, y, scope) {
   let pixelsPerBp = null;
 
   for (const record of (records || [])) {
@@ -1185,6 +1211,12 @@ function drawGlobalScaleBar(layout, records, y) {
     const box = label.getBBox();
     if (box.x < 0) label.setAttribute("x", x - box.x);
     if (box.x + box.width > CONFIG.width) label.setAttribute("x", x - (box.x + box.width - CONFIG.width));
+  }
+  if (scope) {
+    const label = makeSvgEl("text", {x: centerX, y: y + 63, class: "subTitle",
+      "text-anchor": "middle", "data-scale-row": scope.row});
+    label.textContent = `Scale for ${scope.label} only` + (scope.panel ? " · " + scope.panel : "");
+    svg.appendChild(label);
   }
 }
 
@@ -1268,8 +1300,8 @@ function drawLinks(layouts, blocks, rowYByOriginal) {
       : {"style": `fill:none;stroke:${autoLinkColor}`};
 
     if (useWideRibbon) {
-      const upperInterval = blockIntervalX(upperLayout, b.upper, b.upperStart, b.upperEnd, b.alnLen);
-      const lowerInterval = blockIntervalX(lowerLayout, b.lower, b.lowerStart, b.lowerEnd, b.alnLen);
+      const upperInterval = blockIntervalX(upperLayout, b.upper, b.upperStart, b.upperEnd);
+      const lowerInterval = blockIntervalX(lowerLayout, b.lower, b.lowerStart, b.lowerEnd);
       if (upperInterval === null || lowerInterval === null) continue;
       const lowerA = visual === "-" ? lowerInterval.right : lowerInterval.left;
       const lowerB = visual === "-" ? lowerInterval.left : lowerInterval.right;
@@ -1308,6 +1340,16 @@ function drawLinks(layouts, blocks, rowYByOriginal) {
       if (!useWideRibbon) path.setAttribute("stroke-width", Math.max(3, strokeWidth(b.alnLen) * 1.8));
     }
     path.dataset.alignmentIndex = alignmentIndex.get(b);
+    if (b.alignmentId != null) path.dataset.alignmentId = b.alignmentId;
+    if (b.pafLine != null) path.dataset.pafLine = b.pafLine;
+    if (b.pafType) path.dataset.pafType = b.pafType;
+    path.dataset.pair = b.pair;
+    path.dataset.nativeStrand = b.strand;
+    path.dataset.displayStrand = visual;
+    path.dataset.upperStart = b.upperStart;
+    path.dataset.upperEnd = b.upperEnd;
+    path.dataset.lowerStart = b.lowerStart;
+    path.dataset.lowerEnd = b.lowerEnd;
     path.setAttribute("role", "button");
     path.setAttribute("tabindex", "0");
     path.setAttribute("aria-pressed", String(marked));
@@ -1690,17 +1732,17 @@ function drawFeatureGroup(track, group, layout, y) {
   const {chr, row, items} = group;
   const item = layout[chr], width = item.x1 - item.x0;
   if (width <= 0 || !items.length) return;
-  const scale = width / item.len, minWidth = Math.min(width, 2);
+  const scale = width / item.len;
   const toX = d => item.reversed ? item.x1 - d : item.x0 + d;
   const starts = new Float64Array(items.length), ends = new Float64Array(items.length);
   const maxIndex = new Uint32Array(items.length);
   const spans = [];
   let a = 0, b = -1, longest = 0;
-  const flush = () => spans.push("M" + toX(a).toFixed(3) + " " + y + "H" + toX(b).toFixed(3));
+  const flush = () => spans.push("M" + toX(a) + " " + y + "H" + toX(b));
   for (let i = 0; i < items.length; i++) {
     const [start, end] = items[i];
-    const left = starts[i] = Math.min(start * scale, width - minWidth);
-    const right = ends[i] = Math.min(width, Math.max(end * scale, left + minWidth));
+    const left = starts[i] = Math.min(start * scale, width);
+    const right = ends[i] = Math.min(width, end * scale);
     if (right > ends[longest]) longest = i;
     maxIndex[i] = longest;
     if (left > b) {
@@ -1759,7 +1801,9 @@ function renderTraceRows(genomes, layouts) {
       .sort((a, b) => a[1].x0 - b[1].x0 || naturalSort(a[0], b[0]))
       .map(([id, item]) => ({id, x0: item.x0, x1: item.x1,
         display_reversed: Boolean(item.reversed), overview_only: Boolean(item.overviewOnly)}));
-    return {source_row: row, label: genome.label, chromosomes};
+    const fit = layoutFits.get(layouts[row]) || {};
+    const subpixel_count = chromosomes.filter(c => c.x1 - c.x0 < 1 - 1e-9).length;
+    return {source_row: row, label: genome.label, chromosomes, layout_fit: {...fit, subpixel_count}};
   });
 }
 
@@ -1767,6 +1811,23 @@ function recordRenderTrace(current, layouts) {
   const trace = {schema: "autokys.render_trace.v1", coordinate_scope: "actual browser SVG x positions; native genomic coordinates unchanged",
     order_mode: document.getElementById("chromosomeOrder").value,
     canvas_width: CONFIG.width, rows: renderTraceRows(current.genomes, layouts)};
+  if (CONFIG.drawingSummary) {
+    const visible = new Map();
+    for (const b of current.blocks) visible.set(b.pair, (visible.get(b.pair) || 0) + 1);
+    trace.drawing = CONFIG.drawingSummary.map(s => ({
+      ...s, upper: GENOMES[s.pair].label, lower: GENOMES[s.pair + 1].label,
+      visible: visible.get(s.pair) || 0,
+      hidden_by_view: s.drawn - (visible.get(s.pair) || 0),
+      initial_status: !s.filtered ? "no_filtered_blocks" : s.hidden ? "drawing_limit" : "all_drawn"
+    }));
+  }
+  const notice = document.getElementById("layoutNotice");
+  const fits = trace.rows.flatMap(r => [r.layout_fit, r.layout_fit.additional_panel].filter(Boolean));
+  const messages = [];
+  if (fits.some(f => f.preferred_gap_reduced || f.gap_capped)) messages.push("Gaps reduced to fit");
+  if (fits.some(f => f.subpixel_count)) messages.push("Subpixel bars: widen the canvas or focus");
+  notice.hidden = !messages.length;
+  notice.textContent = messages.join(" · ");
   window.AUTOKARYOSCOPE_RENDER_TRACE = trace;
   const metadata = makeSvgEl("metadata", {id: "autokys-render-trace"});
   metadata.textContent = JSON.stringify(trace);
@@ -1849,13 +1910,28 @@ function draw() {
   let canvasHeight = CONFIG.height + extraHeight;
   if (current.genomes.length > 0) {
     const scaleGenome = current.genomes.find(g => g.records.length);
-    const scaleY = CONFIG.rowYs[current.genomes.length - 1] + extraHeight + 92;
-    if (scaleGenome) drawGlobalScaleBar(layouts[scaleGenome.rowIndex], scaleGenome.records, scaleY);
+    const scaleY = CONFIG.rowYs[current.genomes.length - 1] + extraHeight + Math.max(92, CONFIG.barHeight / 2 + 80);
+    canvasHeight = Math.max(canvasHeight, Math.ceil(scaleY + 78));
+    if (scaleGenome) {
+      const main = scaleGenome.records.filter(r => !r.overviewOnly);
+      const panel = hasExtraScaffolds ? (main.length ? "main panel" : "additional scaffolds") : "";
+      drawGlobalScaleBar(layouts[scaleGenome.rowIndex], main.length ? main : scaleGenome.records,
+        scaleY, {row: scaleGenome.rowIndex, label: scaleGenome.label, panel});
+    }
     if (showCandidates) {
       drawCentromereMarkers(candidates.points);
       canvasHeight = drawCentromereLegend(candidates, Math.max(canvasHeight, scaleY + 54), current.genomes);
     }
     if (features.counts.size) canvasHeight = drawFeatureLegend(features.counts, Math.max(canvasHeight, scaleY + 54));
+  }
+  // Pair labels remain in the exported image even if a drawing cap removed a whole row.
+  for (const pair of window.AUTOKARYOSCOPE_RENDER_TRACE.drawing || []) {
+    if (pair.drawn) continue;
+    const reason = pair.filtered ? `drawing limit, 0 of ${fmtInt(pair.filtered)} filtered blocks drawn`
+      : "no blocks after filtering";
+    drawText(CONFIG.width / 2, canvasHeight + 16,
+      `${pair.upper} → ${pair.lower} · ${reason}`, "subTitle");
+    canvasHeight += 24;
   }
   svg.setAttribute("width", canvasWidth);
   svg.setAttribute("height", canvasHeight);

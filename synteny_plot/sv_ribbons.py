@@ -72,31 +72,54 @@ def _dominant_strand(blocks, axis, start, end):
     return None if plus == minus else "+" if plus > minus else "-"
 
 
-def _paired_projection_matches(event, block):
-    """Require the two event sides to map to one another on this PAF block.
+def _runs_from_paf(block, row):
+    """Recover exact runs for API callers that did not retain geometry."""
+    from .asa import cigar_segments
+    target = (row[5], int(row[6]), int(row[7]), int(row[8]))
+    query = (row[0], int(row[1]), int(row[2]), int(row[3]))
+    upper, lower = [(block[a], block.get(a + "Len"), *_span(block, a))
+                    for a in ("upper", "lower")]
 
-    This is a conservative linear-geometry check.  CIGAR-derived indels are
-    resolved separately and explicit native alignment IDs bypass this fallback;
-    for interval-only records we must not accept independent half-overlaps on
-    opposite sides of a block.
+    def same(axis, placed):
+        return (axis[0] == placed[0] and axis[2:] == placed[2:]
+                and axis[1] in (None, placed[1]))
+
+    normal = same(upper, target) and same(lower, query)
+    if row[4] != block["strand"] or not (normal or (same(upper, query) and same(lower, target))):
+        raise ValueError("PAF evidence no longer matches the selected alignment")
+    cg = [tag[5:] for tag in row[12:] if tag.startswith("cg:Z:")]
+    if len(cg) != 1 or not cg[0] or cg[0].startswith("cg:Z:"):
+        return ()
+    try:
+        return cigar_segments(block, cigar=cg[0], reversed_roles=not normal,
+                              paf_tags=row[12:], paf_nmatch=int(row[9]))
+    except ValueError:
+        return ()
+
+
+def _paired_projection_matches(event, block):
+    """Count only aligned base pairs inside both native half-open intervals.
+
+    A run maps the upper base x to x + offset or offset - x. Map the
+    query interval back into upper coordinates before clipping to this
+    run and the reference interval. M, = and X pair bases, I/D/N do not.
     """
-    ref, qry = event["ref"], event["qry"]
-    if ref["start"] == ref["end"] or qry["start"] == qry["end"]:
-        return False
-    r0 = max(ref["start"], block["upperStart"])
-    r1 = min(ref["end"], block["upperEnd"])
-    q0 = max(qry["start"], block["lowerStart"])
-    q1 = min(qry["end"], block["lowerEnd"])
+    from .asa import cigar_segments
+    r, q = event["ref"], event["qry"]
+    r0, r1 = r["start"], r["end"]
+    q0, q1 = q["start"], q["end"]
     if r0 >= r1 or q0 >= q1:
         return False
-    if block["strand"] == "+":
-        p0 = block["lowerStart"] + (r0 - block["upperStart"])
-        p1 = block["lowerStart"] + (r1 - block["upperStart"])
-    else:
-        p0 = block["lowerEnd"] - (r1 - block["upperStart"])
-        p1 = block["lowerEnd"] - (r0 - block["upperStart"])
-    overlap = max(0, min(q1, p1) - max(q0, p0))
-    return overlap > 0 and 2 * overlap >= (q1 - q0) and 2 * overlap >= (p1 - p0)
+    try:
+        runs = cigar_segments(block)
+    except ValueError:
+        return False
+    paired = 0
+    for sign, offset, start, end in runs or ():
+        lo, hi = ((q0 - offset, q1 - offset) if sign == "+" else
+                  (offset - q1 + 1, offset - q0 + 1))
+        paired += max(0, min(end, r1, hi) - max(start, r0, lo))
+    return paired > 0 and 2 * paired >= max(r1 - r0, q1 - q0)
 
 
 def _interval_links(event, blocks):
@@ -157,7 +180,7 @@ def associate_ribbons(bundle, blocks, alignment_dir):
                 per_line[count] = b
                 if b.get("pafType") in {"S", "i"} or not 20 <= int(b.get("mapq", 0)) < 255:
                     continue
-                relevant.append(b)
+                relevant.append(dict(b, _asa_segments=_runs_from_paf(b, row)))
                 for kind, ref, qry, ids in _cigar_indels(b, row, minimum):
                     indels[kind].append((ref, qry, ids))
         for kind, ref, qry, ids in _gap_indels(relevant, minimum):

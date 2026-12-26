@@ -11,6 +11,9 @@ import json
 import re
 from pathlib import Path
 
+from .paf import parse_paf_fields, validate_paf_cigar
+from .sv_validation import fingerprint
+
 
 _CIGAR = re.compile(r"([1-9][0-9]*)([M=XIDN])")
 _KINDS = {"forward", "inversion", "duplication", "inverted_duplication", "deletion"}
@@ -45,15 +48,18 @@ def _open(path):
     return opener(path, "rt", encoding="utf-8-sig", newline="")
 
 
-def _lines(path):
+def _lines(path, *, bed=False):
+    # In region and flank PAFs the first field is the query ID, even for '#'.
     with _open(path) as stream:
         for number, line in enumerate(stream, 1):
-            if line.strip() and not line.startswith("#"):
+            if line.strip() and not (bed and line.startswith("#")):
                 yield number, line.rstrip("\r\n").split("\t")
 
 
 def _project(cigar, u0, u1, l0, l1, strand, upper, lower, split_gap):
     """Walk the two sequence axes; intersect each paired run in CIGAR offsets."""
+    if strand not in ("+", "-"):
+        raise ValueError("Invalid PAF strand")
     u = u0
     sign = 1 if strand == "+" else -1
     q = l0 if sign == 1 else l1
@@ -91,22 +97,25 @@ def _project(cigar, u0, u1, l0, l1, strand, upper, lower, split_gap):
     return segments, gaps
 
 
-def _paf_record(f, upper, lower, space, split_gap, counts):
+def _paf_record(f, upper, lower, space, split_gap, counts, *, declared=None, inventory=None):
     counts["paf_records"] += 1
-    if len(f) < 12:
-        raise ValueError("expected at least 12 PAF fields")
+    row = parse_paf_fields(f, "PAF", {} if declared is None else declared)
+    cigar = validate_paf_cigar(row, "PAF")
+    if space == "genome" and inventory is not None:
+        for axis, seq in (("t", upper), ("q", lower)):
+            expected = inventory(seq, row[axis + "name"])
+            if expected is not None and expected != row[axis + "len"]:
+                raise ValueError(f"PAF length differs from inventory for {seq['species']}/{row[axis+'name']}")
     key = "chrom" if space == "genome" else "id"
     if (f[5], f[0]) != (upper[key], lower[key]):
         if space == "window":
             raise ValueError("window PAF target/query must match the upper/lower row ids")
         counts["paf_other_sequence"] += 1
         return []
-    qlen, l0, l1 = map(int, f[1:4])
-    ulen, u0, u1, nmatch, blocklen, mapq = map(int, f[6:12])
-    strand = f[4]
-    if not (strand in ("+", "-") and 0 <= l0 < l1 <= qlen and 0 <= u0 < u1 <= ulen
-            and 0 <= nmatch <= blocklen and 0 <= mapq <= 255):
-        raise ValueError("invalid PAF strand, coordinates, match count, block length or MAPQ")
+    qlen, l0, l1 = row["qlen"], row["qstart"], row["qend"]
+    ulen, u0, u1 = row["tlen"], row["tstart"], row["tend"]
+    nmatch, blocklen, mapq = row["nmatch"], row["alnlen"], row["mapq"]
+    strand = row["strand"]
     if space == "window":
         if any(length != row["end"]-row["start"] for length,row in ((ulen,upper),(qlen,lower))):
             raise ValueError("window PAF sequence length differs from manifest window length")
@@ -119,27 +128,17 @@ def _paf_record(f, upper, lower, space, split_gap, counts):
         counts["paf_outside_window"] += 1
         return []
 
-    tags = {}
-    for field in f[12:]:
-        name = field[:2]
-        if name in ("cg", "tp"):
-            parts = field.split(":", 2)
-            if (len(parts) != 3 or parts[0] != name or name in tags or
-                    parts[1] != {"cg":"Z", "tp":"A"}[name] or
-                    (name == "tp" and len(parts[2]) != 1)):
-                raise ValueError(f"invalid or duplicate {name} tag")
-            tags[name] = parts[2]
-    if "cg" not in tags:
+    if cigar is None:
         counts["paf_no_cg"] += 1
         return []
-    segments, gaps = _project(tags["cg"], u0, u1, l0, l1, strand, upper, lower, split_gap)
+    segments, gaps = _project(cigar, u0, u1, l0, l1, strand, upper, lower, split_gap)
     counts["large_gap_ops"] += gaps
     if not segments:
         counts["paf_no_paired_bases"] += 1
         return []
     counts["paf_drawn"] += 1
     counts["alignment_links"] += len(segments)
-    tp = tags.get("tp")
+    tp = next((t[5:] for t in row["tags"] if t.startswith("tp:A:")), None)
     for s in segments:
         s.update(kind="alignment", strand=strand, identity=nmatch/blocklen if blocklen else None,
                  identity_basis="paf_record_nmatch/blocklen", nmatch=nmatch, blocklen=blocklen,
@@ -165,7 +164,7 @@ def _track(base, spec, row, stats):
     source = _text(spec.get("path"), "track path")
     path = base / source
     items = []
-    for number, f in _lines(path):
+    for number, f in _lines(path, bed=True):
         try:
             if len(f) not in (4, 9):
                 raise ValueError("expected tab-separated BED4 or BED9")
@@ -238,7 +237,7 @@ def _events(path, source, upper, lower, counts):
                 raise ValueError(f"{path}:{reader.line_num}: {exc}") from exc
 
 
-def build_region_data(manifest_path):
+def build_region_data(manifest_path, *, inventory=None, input_audit=None):
     """Load a JSON manifest; relative paths resolve against its parent directory.
 
     At least two rows are required. Each adjacent pair needs a PAF, an explicit
@@ -309,7 +308,20 @@ def build_region_data(manifest_path):
                  pairs_with_paf=len(paf_specs), pairs_without_paf=len(adjacent)-len(paf_specs),
                  pairs_not_compared=len(skips), pairs_events_only=len(adjacent)-len(skips)-len(paf_specs))
     for key,(upper,lower) in adjacent.items():
+        # Keep input paths and byte digests in the local audit only.
+        def record_input(kind, source, space, records, links):
+            if input_audit is not None:
+                item = dict(upper=key[0], lower=key[1], kind=kind, path=source,
+                            space=space, records=records, links=links)
+                if source is not None:
+                    item["sha256"] = fingerprint(path.parent / source)
+                    item["status"] = "empty" if not records else "drawn" if links else "not_drawn"
+                else:
+                    item["status"] = "skipped"
+                input_audit.append(item)
+
         if key in skips:
+            record_input("skip", None, None, None, None)
             stats["pairs"].append(dict(upper=key[0], lower=key[1], status="not_compared",
                                        reason=skips[key], paf_provided=False, event_files_provided=0,
                                        **dict.fromkeys(_COUNTS)))
@@ -322,18 +334,23 @@ def build_region_data(manifest_path):
                 raise ValueError(f"{key}: space must be genome or window")
             source = _text(spec.get("paf"), "paf")
             paf = path.parent / source
+            declared = {}
             for number,f in _lines(paf):
                 try:
-                    segments = _paf_record(f,upper,lower,space,split_gap,counts)
+                    segments = _paf_record(f,upper,lower,space,split_gap,counts,
+                                           declared=declared, inventory=inventory)
                 except ValueError as exc:
                     raise ValueError(f"{paf}:{number}: {exc}") from exc
                 for segment in segments:
                     links.append(dict(upper=key[0],lower=key[1], source=source, source_file=source,
                                       evidence_type="paf", source_line=number,
                                       space=space, **segment))
+            record_input("paf", source, space, counts["paf_records"], counts["alignment_links"])
         for event_spec in evt_specs[key]:
             source = _text(event_spec.get("path"), "event path")
+            before, n = counts["event_records"], len(links)
             links.extend(_events(path.parent/source,source,upper,lower,counts))
+            record_input("events", source, "genome", counts["event_records"] - before, len(links) - n)
         stats["pairs"].append(dict(upper=key[0],lower=key[1], paf_provided=spec is not None,
                                    status="compared" if spec is not None else "events_only",
                                    event_files_provided=len(evt_specs[key]), **counts))

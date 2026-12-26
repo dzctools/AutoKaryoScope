@@ -25,7 +25,7 @@ def build_html(genomes, blocks, init_turns,
                dominant_chr_pair_keys=None,
                centromeres=None,
                feature_tracks=None,
-               chromosome_order="synteny", show_reverse_paf=False):
+               chromosome_order="synteny", show_reverse_paf=False, drawing_summary=None):
     # Historical HTML can contain native event annotations. Reuse coordinates only.
     blocks = [{k:v for k,v in b.items() if not k.startswith(("sv", "assessment", "displayStatus", "displayType"))}
               for b in blocks]
@@ -58,6 +58,8 @@ def build_html(genomes, blocks, init_turns,
     }
     if show_reverse_paf:
         config["showReversePaf"] = True
+    if drawing_summary is not None:
+        config["drawingSummary"] = drawing_summary
     if centromeres is not None:
         config["centromeres"] = centromeres
     if feature_tracks is not None:

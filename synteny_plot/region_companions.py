@@ -8,6 +8,7 @@ from .centromere_detail_view import render_detail
 from .centromere_details import _clipped, make_comparisons
 from .centromere_ordered import summarize_comparison
 from .complex_view import render_region_html
+from .matrix_provenance import validate_matrix_provenance
 
 
 def render_complex(catalog, overview_page, detail_page):
@@ -70,8 +71,15 @@ def build_catalog(genomes, blocks, turns, candidates, windows=None):
                   evidence="paf",identity=b.get("identity"),mapq=b.get("mapq"),
                   source="Overview alignment "+str(b.get("alignmentId",i+1)),
                   source_line=b.get("pafLine",i+1))
+        # A shared window can contain several candidates. Clip this source
+        # alignment once per distinct pair of windows, never across PAF rows.
+        clipped_windows = set()
         for u in indexed[upper,b["upper"]]:
             for v in indexed[lower,b["lower"]]:
+                key = tuple(c["window"][k] for c in (u, v) for k in ("start", "end"))
+                if key in clipped_windows:
+                    continue
+                clipped_windows.add(key)
                 part=_clipped(link,u["window"],v["window"])
                 if part:
                     catalog["links"].append(dict(part,upperSpecies=upper,lowerSpecies=lower,
@@ -98,7 +106,10 @@ def write_companions(overview, layer, genomes, blocks, turns, matrices=()):
     # window than the annotated candidate.  Preserve the candidate interval,
     # but widen only its bundled display window so provenance validation and
     # the sequence heatmap can reach every reported matrix bin.
+    native = {c["id"]: c for c in candidates}
+    lengths = {g["label"]: {r["seq_id"]: r["length"] for r in g["records"]} for g in genomes}
     for matrix in matrices or ():
+        validate_matrix_provenance(matrix, native, lengths, native_scope=True)
         for side in ("upper", "lower"):
             cid = matrix.get(side + "Id")
             c = next((x for x in candidates if x["id"] == cid), None)
